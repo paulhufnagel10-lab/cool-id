@@ -331,6 +331,7 @@
     undress();
     looks = {};
     copies = new WeakMap();
+    mergedLists = new WeakMap();
     if (ownId) {
       var own = cleanLook(ownLook());
       if (Object.keys(own).length) looks[ownId] = own;
@@ -342,7 +343,9 @@
       Object.keys(looks).forEach(function (id) { dressUser(store.getUser(id)); });
       store.emitChange();
     } catch (e) {}
-    try { metro.findByStoreName("UserProfileStore").emitChange(); } catch (e) {}
+    ["UserProfileStore", "PresenceStore"].forEach(function (name) {
+      try { metro.findByStoreName(name).emitChange(); } catch (e) {}
+    });
   }
 
   /** Discord schreibt in der API sku_id, im Programm aber skuId. */
@@ -452,7 +455,7 @@
     });
   }
 
-  /** only: "banner", "badges" oder leer fuer alles. Liefert die Anzahl der Teile. */
+  /** only: "banner", "badges", "activity" oder leer fuer alles. Liefert die Anzahl der Teile. */
   function copyProfile(id, only) {
     if (!/^\d{17,20}$/.test(id)) return Promise.resolve(0);
     var loadedAlready = loadedProfile(id);
@@ -466,8 +469,11 @@
       if (connections.length) {
         storage.connections = JSON.stringify({ list: cleanConnections(ownConnections().concat(connections)) });
       }
+      var extra = readExtra(id, only);
       saveLook(look);
-      return Object.keys(look).length + badges.length + connections.length;
+      saveExtra(extra);
+      return Object.keys(look).length + badges.length + connections.length +
+        Object.keys(extra).length + Math.max(0, (extra.activities || []).length - 1);
     });
   }
 
@@ -476,7 +482,7 @@
   }
 
   function clearAll() {
-    storage.look = storage.badges = storage.connections = storage.banner = storage.colors = "";
+    storage.look = storage.extra = storage.badges = storage.connections = storage.banner = storage.colors = "";
     refreshLooks();
   }
 
@@ -580,7 +586,11 @@
   function privateLook() {
     var look = {}, badges = ownBadges(), connections = ownConnections();
     var hide = storage.hideReal === "1";
+    var extra = ownExtra();
     if (hide) look.hide = true;
+    if (extra.widgets) look.widgets = decode(extra.widgets);
+    if (extra.wishlist) look.wishlist = decode(extra.wishlist);
+    if (hide || extra.activities) look.activities = decode(extra.activities || []);
     if (hide || badges.length) look.badges = badges;
     if (hide || connections.length) {
       look.connections = connections.map(function (entry, index) {
@@ -588,6 +598,156 @@
       });
     }
     return look;
+  }
+
+  // ---- Board, Wunschliste, Aktivitaet ----------------------------------
+  var EMPTY = [];
+  // Echte Liste -> Liste mit kopierten Aktivitaeten, damit das Ergebnis stabil bleibt.
+  var mergedLists = new WeakMap();
+
+  /** Speichert auch Datumswerte so, dass Discord sie nach einem Neustart wieder versteht. */
+  function encode(value) {
+    if (value instanceof Date) return { $date: value.getTime() };
+    if (Array.isArray(value)) return value.map(encode);
+    if (!value || typeof value !== "object") return value;
+    var copy = {};
+    Object.keys(value).forEach(function (key) {
+      if (typeof value[key] !== "function") copy[key] = encode(value[key]);
+    });
+    return copy;
+  }
+
+  function decode(value) {
+    if (Array.isArray(value)) return value.map(decode);
+    if (!value || typeof value !== "object") return value;
+    if (typeof value.$date === "number") return new Date(value.$date);
+    var copy = {};
+    Object.keys(value).forEach(function (key) { copy[key] = decode(value[key]); });
+    return copy;
+  }
+
+  /** Nur was man sieht. Beitreten, Zuschauen und Knoepfe fallen weg. */
+  function cleanActivity(raw) {
+    var clean = { flags: 0 };
+    ["name", "type", "created_at", "application_id", "details", "state", "timestamps", "assets",
+      "platform", "status_display_type"].forEach(function (key) {
+      if (raw[key] != null) clean[key] = encode(raw[key]);
+    });
+    clean.id = FAKE_ID + (raw.application_id || raw.name);
+    // Spotify erkennt Discord nur an diesen beiden Feldern.
+    if (raw.type === 2) {
+      clean.id = raw.id;
+      clean.sync_id = raw.sync_id;
+    }
+    return clean;
+  }
+
+  function ownExtra() {
+    var saved = parse(storage.extra), extra = {};
+    if (Array.isArray(saved.widgets) && saved.widgets.length) extra.widgets = saved.widgets;
+    if (saved.wishlist && Array.isArray(saved.wishlist.ids) && saved.wishlist.ids.length) extra.wishlist = saved.wishlist;
+    if (Array.isArray(saved.activities)) {
+      var activities = saved.activities.filter(function (entry) { return entry && typeof entry.name === "string"; });
+      if (activities.length) extra.activities = activities;
+    }
+    return extra;
+  }
+
+  function saveExtra(change) {
+    var extra = Object.assign(ownExtra(), change);
+    Object.keys(extra).forEach(function (key) { if (extra[key] === null) delete extra[key]; });
+    storage.extra = JSON.stringify(extra);
+    refreshLooks();
+  }
+
+  function readExtra(id, only) {
+    function ask(storeName, method, args) {
+      try { return metro.findByStoreName(storeName)[method].apply(metro.findByStoreName(storeName), args); } catch (e) {}
+    }
+    var extra = {};
+    if (!only || only === "activity") {
+      // Typ 4 ist der eigene Status-Text, kein Spiel.
+      var activities = (ask("PresenceStore", "getActivities", [id]) || []).filter(function (entry) {
+        return entry && entry.type !== 4;
+      });
+      if (activities.length) extra.activities = activities.map(cleanActivity);
+    }
+    if (only) return extra;
+    var widgets = ask("UserProfileStore", "getWidgets", [id]);
+    if (Array.isArray(widgets) && widgets.length) extra.widgets = encode(widgets);
+    var ids = ask("UserProfileStore", "getWishlistIds", [id]);
+    if (Array.isArray(ids) && ids.length) {
+      extra.wishlist = { ids: ids.slice(), settings: {} };
+      ids.forEach(function (wishlist) {
+        extra.wishlist.settings[wishlist] = encode(ask("UserProfileStore", "getWishlistSettings", [id, wishlist])) || null;
+      });
+    }
+    return extra;
+  }
+
+  function mergeActivities(real) {
+    var look = looks[ownId];
+    var wantedList = look && look.activities;
+    if (!wantedList) return real;
+    if (look.hide || !Array.isArray(real) || !real.length) return wantedList;
+    if (!mergedLists.has(real)) mergedLists.set(real, wantedList.concat(real));
+    return mergedLists.get(real);
+  }
+
+  /** Patcht alle Abfragen eines Stores, die es in dieser Discord-Version gibt. */
+  function patchStore(storeName, methods) {
+    var store = metro.findByStoreName(storeName);
+    var undo = [];
+    Object.keys(methods).forEach(function (method) {
+      if (typeof store[method] !== "function") return;
+      undo.push(patcher.after(method, store, function (args, result) {
+        return ownId && args[0] === ownId && looks[ownId] ? methods[method](looks[ownId], args, result) : result;
+      }));
+    });
+    if (!undo.length) throw new Error(storeName);
+    return function () { undo.forEach(function (unpatch) { unpatch(); }); };
+  }
+
+  function patchExtras() {
+    tryPatch("Board", function () {
+      return patchStore("UserProfileStore", {
+        getWidgets: function (look, args, real) { return look.widgets || (look.hide && real ? EMPTY : real); }
+      });
+    });
+    tryPatch("Wunschliste", function () {
+      return patchStore("UserProfileStore", {
+        getWishlistIds: function (look, args, real) { return look.wishlist ? look.wishlist.ids : look.hide ? EMPTY : real; },
+        getFirstWishlistId: function (look, args, real) { return look.wishlist ? look.wishlist.ids[0] : look.hide ? null : real; },
+        getWishlistSettings: function (look, args, real) {
+          return (look.wishlist && look.wishlist.settings && look.wishlist.settings[args[1]]) || real;
+        }
+      });
+    });
+    // Nur die Anzeige. Der SelfPresenceStore bleibt unberuehrt, denn daraus
+    // schickt Discord die eigene Aktivitaet an andere.
+    tryPatch("Aktivität", function () {
+      return patchStore("PresenceStore", {
+        getActivities: function (look, args, real) { return mergeActivities(real); },
+        getUnfilteredActivities: function (look, args, real) { return mergeActivities(real); },
+        getPrimaryActivity: function (look, args, real) {
+          return look.activities ? look.activities[0] || null : real;
+        },
+        findActivity: function (look, args, real) {
+          var found = (look.activities || EMPTY).filter(function (entry) { return args[1](entry); })[0];
+          return found || (look.hide ? null : real);
+        },
+        getApplicationActivity: function (look, args, real) {
+          var found = (look.activities || EMPTY).filter(function (entry) { return entry.application_id === args[1]; })[0];
+          return found || (look.hide ? null : real);
+        }
+      });
+    });
+  }
+
+  function activityLabel(activity) {
+    var start = activity.timestamps && Number(activity.timestamps.start);
+    var hours = start ? Math.floor((Date.now() - start) / 3600000) : 0;
+    return activity.name + (hours > 0 ? " (" + hours + " Std.)" : "");
   }
 
   /** Einzeln abgesichert: Aendert Discord eine Stelle, laeuft der Rest weiter. */
@@ -675,6 +835,7 @@
       return patchGetter("nameplate", function (look) { return look.plate; });
     });
     tryPatch("Verbindungen ohne Link", patchPlatformLinks);
+    patchExtras();
     tryPatch("Join-Datum", function () {
       return patcher.after("extractTimestamp", metro.findByProps("extractTimestamp"), function (args, time) {
         return ownId && args[0] === ownId && wanted.time !== null ? wanted.time : time;
@@ -702,7 +863,7 @@
     var nameState = React.useState(""), name = nameState[0], setName = nameState[1];
     var verifiedState = React.useState(true), verified = verifiedState[0], setVerified = verifiedState[1];
 
-    var look = cleanLook(ownLook()), badges = ownBadges(), connections = ownConnections();
+    var look = cleanLook(ownLook()), badges = ownBadges(), connections = ownConnections(), extra = ownExtra();
     var hide = storage.hideReal === "1";
 
     function text(content, color) {
@@ -781,6 +942,13 @@
     if (look.effect) chips.push(chip("effect", "Profileffekt", look.effect.thumbnailPreviewSrc, dropLook("effect")));
     if (look.colors) chips.push(chip("colors", "Farben", null, dropLook("colors")));
     if (look.banner) chips.push(chip("banner", "Banner", look.banner, dropLook("banner")));
+    if (extra.widgets) chips.push(chip("widgets", "Board", null, function () { saveExtra({ widgets: null }); }));
+    if (extra.wishlist) chips.push(chip("wishlist", "Wunschliste", null, function () { saveExtra({ wishlist: null }); }));
+    (extra.activities || []).forEach(function (activity, index) {
+      chips.push(chip("a" + index, activityLabel(activity), null, function () {
+        saveExtra({ activities: extra.activities.filter(function (other) { return other !== activity; }) });
+      }));
+    });
     badges.forEach(function (badge) {
       chips.push(chip("b" + badge.id, badge.description || badge.id, CDN + "badge-icons/" + badge.icon + ".png", function () {
         saveBadges(badges.filter(function (other) { return other !== badge; }));
@@ -807,10 +975,10 @@
 
       card([
         title("Profil kopieren"),
-        text("Profil der Person öffnen, User-ID kopieren und hier einfügen."),
+        text("Profil der Person öffnen, auch Board und Wunschliste kurz antippen. Dann User-ID kopieren und hier einfügen."),
         field(person, "User-ID der Person", setPerson),
         button("Alles kopieren", copy(), true, true),
-        row([button("Nur Banner", copy("banner")), button("Nur Abzeichen", copy("badges"))]),
+        row([button("Nur Banner", copy("banner")), button("Nur Abzeichen", copy("badges")), button("Nur Aktivität", copy("activity"))]),
         note ? text(note, "#ffffff") : null
       ]),
 
@@ -916,7 +1084,7 @@
   return {
     onLoad: function () {
       if (typeof storage.fakeId !== "string") storage.fakeId = DEFAULT_ID;
-      ["realId", "fakeName", "fakeUsername", "fakeDate", "look", "colors", "banner", "connections", "badges", "hideReal"].forEach(function (key) {
+      ["realId", "fakeName", "fakeUsername", "fakeDate", "look", "colors", "banner", "connections", "badges", "extra", "hideReal"].forEach(function (key) {
         if (typeof storage[key] !== "string") storage[key] = "";
       });
       // Frueher gab es den Schalter getrennt fuer Abzeichen und Verbindungen.
