@@ -2,7 +2,7 @@
   // Der Loader fuehrt "return <diese Datei>" aus: Die Datei muss deshalb direkt
   // mit dem Ausdruck beginnen und darf nicht mit einem Semikolon enden.
   // Steht in der Diagnose, damit man sieht, ob ein Update angekommen ist.
-  var VERSION = "3.3";
+  var VERSION = "3.4";
   var DEFAULT_ID = "1234";
   var metro = vendetta.metro;
   var patcher = vendetta.patcher;
@@ -511,6 +511,66 @@
         });
       } catch (e) {}
     });
+  }
+
+  // Zaehlt, wie oft Discord die Hintergrundfarben des eigenen Profils abfragt.
+  var themeHits = { Abfrage: 0, Ersetzt: 0 };
+
+  /** Die fertigen Farben fuers eigene Profil, oder null, wenn nichts zu aendern ist. */
+  function ownTheme(user, profile, pending, oldFirst, oldSecond) {
+    var id = (user && user.id) || (profile && profile.userId);
+    if (!ownId || id !== ownId) return null;
+    themeHits.Abfrage++;
+    var colors = looks[id] && looks[id].colors;
+    // Im Profil-Editor gelten die Farben, die dort gerade ausprobiert werden.
+    if (!colors || pending) return null;
+    themeHits.Ersetzt++;
+    var first = [colors[0], oldFirst, colors[1]].filter(function (color) { return color != null; })[0];
+    var second = [colors[1], oldSecond, first].filter(function (color) { return color != null; })[0];
+    return [first, second];
+  }
+
+  /** Helle Farben brauchen dunkle Schrift und umgekehrt. Discord entscheidet das selbst. */
+  function themeFor(color, old) {
+    try {
+      var theme = metro.findByProps("getProfileTheme").getProfileTheme(color);
+      if (theme) return theme;
+    } catch (e) {}
+    return old || "dark";
+  }
+
+  /**
+   * Am Handy holt die Profilansicht ihren Hintergrund aus einer dieser Funktionen. Je nach
+   * Discord-Version gibt es nur eine davon. Die Farben im Profil allein reichen nicht.
+   */
+  function patchProfileTheme() {
+    var undo = [];
+    function hook(name, callback) {
+      var modules = [];
+      [["default", function () { return metro.findByName(name, false); }],
+        [name, function () { return metro.findByProps(name); }]].forEach(function (entry) {
+        var module = null;
+        try { module = entry[1](); } catch (e) {}
+        if (!module || typeof module[entry[0]] !== "function" || modules.indexOf(module) >= 0) return;
+        modules.push(module);
+        undo.push(patcher.after(entry[0], module, callback));
+      });
+    }
+    hook("useProfileTheme", function (args, result) {
+      var options = args[0];
+      if (!options || !result || typeof result !== "object") return result;
+      var colors = ownTheme(options.user, options.displayProfile, options.pendingThemeColors,
+        result.primaryColor, result.secondaryColor);
+      return colors ? Object.assign({}, result, {
+        theme: themeFor(colors[0], result.theme), primaryColor: colors[0], secondaryColor: colors[1]
+      }) : result;
+    });
+    hook("useProfileThemeColors", function (args, result) {
+      var old = Array.isArray(result) ? result : [];
+      return ownTheme(args[0], args[1], args[2] && args[2].pendingThemeColors, old[0], old[1]) || result;
+    });
+    if (!undo.length) throw new Error("useProfileTheme");
+    return function () { undo.forEach(function (unpatch) { unpatch(); }); };
   }
 
   /** Nachrichten und Listen fragen das Profilbild direkt beim Nutzerobjekt ab. */
@@ -1362,6 +1422,7 @@
         return presentProfile(args[0], profile);
       });
     });
+    tryPatch("Profil-Verlauf", patchProfileTheme);
     tryPatch("Banner", function () { return patchImageHelper("getUserBannerURL", swapBannerUrl); });
     tryPatch("Profilbild", function () { return patchImageHelper("getUserAvatarURL", swapAvatarUrl); });
     tryPatch("Profilbild (Quelle)", function () { return patchImageHelper("getUserAvatarSource", swapAvatarSource); });
@@ -1687,7 +1748,7 @@
         return [text(Object.keys(status).map(function (key) {
           return (status[key] ? "OK: " : "FEHLT: ") + key;
         }).join("\n") + (chatFields ? "\nChat-Felder: " + chatFields : "") +
-          "\nFarben: " + colorInfo() + (storage.colorSource ? "\nVerlauf der Person: " + storage.colorSource : "") + "\nServer-Tag: " + tagInfo() + "\nBanner: " + hits(bannerHits) + "\nProfilbild: " + hits(avatarHits) +
+          "\nFarben: " + colorInfo() + (storage.colorSource ? "\nVerlauf der Person: " + storage.colorSource : "") + "\nProfil-Verlauf: " + hits(themeHits) + "\nServer-Tag: " + tagInfo() + "\nBanner: " + hits(bannerHits) + "\nProfilbild: " + hits(avatarHits) +
           "\nGewählt: " + (Object.keys(look).join(", ") || "nichts") + "\nVersion: " + VERSION)];
       })
     );
