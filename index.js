@@ -1,6 +1,8 @@
 (function () {
   // Der Loader fuehrt "return <diese Datei>" aus: Die Datei muss deshalb direkt
   // mit dem Ausdruck beginnen und darf nicht mit einem Semikolon enden.
+  // Steht in der Diagnose, damit man sieht, ob ein Update angekommen ist.
+  var VERSION = "3.1";
   var DEFAULT_ID = "1234";
   var metro = vendetta.metro;
   var patcher = vendetta.patcher;
@@ -123,13 +125,25 @@
         palette: String(plate.palette || "none"), label: String(plate.label || "")
       };
     }
-    if (effect) look.effect = effect;
+    if (effect) {
+      look.effect = Object.assign({}, effect);
+      // Geliehene Effekte laufen bei der Person ab, die Kopie soll bleiben.
+      delete look.effect.expiresAt;
+      delete look.effect.expires_at;
+    }
+    if (item(raw.frame)) look.frame = { skuId: String(raw.frame.skuId), type: 3 };
+    // Eine Farbe darf fehlen, die nimmt Discord dann aus dem Profilbild.
     if (Array.isArray(raw.colors) && raw.colors.length === 2 && raw.colors.every(function (c) {
-      return typeof c === "number" && c >= 0 && c <= 0xffffff;
-    })) look.colors = raw.colors.slice();
+      return c === null || (typeof c === "number" && c >= 0 && c <= 0xffffff);
+    }) && raw.colors.some(function (c) { return c !== null; })) look.colors = raw.colors.slice();
     if (typeof raw.accent === "number" && raw.accent >= 0 && raw.accent <= 0xffffff) look.accent = raw.accent;
     if (typeof raw.premium === "number") look.premium = raw.premium;
-    if (/^https:\/\/\S+$/.test(raw.banner || "")) look.banner = raw.banner;
+    ["banner", "avatar"].forEach(function (key) {
+      if (/^https:\/\/\S+$/.test(raw[key] || "")) look[key] = raw[key];
+    });
+    ["bio", "pronouns"].forEach(function (key) {
+      if (typeof raw[key] === "string" && raw[key].trim()) look[key] = raw[key];
+    });
     return look;
   }
 
@@ -139,9 +153,27 @@
     target[key] = value;
   }
 
+  /**
+   * Bildkennung zu einem Link. Discord zeichnet Banner und Profilbild nur neu, wenn
+   * sich diese Kennung aendert. Mit "a_" am Anfang gilt das Bild als animiert.
+   */
+  function imageHash(url) {
+    var match = /\/(?:banners|avatars)\/\d+\/(\w+)/.exec(url);
+    if (match) return match[1];
+    var sum = 7;
+    for (var i = 0; i < url.length; i++) sum = (sum * 31 + url.charCodeAt(i)) >>> 0;
+    return (/\.gif(\?|$)/i.test(url) ? "a_" : "") + "c001" + sum.toString(16);
+  }
+
   function dressUser(user) {
     var look = user && looks[user.id];
     if (!look) return;
+    if (look.avatar) set(user, "avatar", imageHash(look.avatar));
+    if (look.banner) set(user, "banner", imageHash(look.banner));
+    ["bio", "pronouns"].forEach(function (key) {
+      // Nur der eigene Nutzer hat diese Felder zusaetzlich zum Profil.
+      if (typeof user[key] === "string" && (look[key] || look.hide)) set(user, key, look[key] || "");
+    });
     if (look.deco || look.hide) {
       var deco = look.deco || null;
       set(user, "avatarDecorationData", deco);
@@ -187,6 +219,9 @@
         direct = true;
         if (look && look.deco) message[key] = decoUrl(look.deco, value);
         else if (look && look.hide && value) message[key] = null;
+      } else if (/^avatarur[il]$/i.test(key) && typeof value === "string" && look && look.avatar) {
+        avatarHits.Chat++;
+        message[key] = avatarFor(look, value);
       } else if (typeof value === "string" && look && look.deco && value.length < 400 && DECO_PATH.test(value)) {
         direct = true;
         message[key] = decoUrl(look.deco, value);
@@ -270,11 +305,14 @@
       if (look.hide) set(profile, "premiumType", look.premium || 0);
     }
     if (look.banner) {
-      // Ohne eigenen Banner fragt Discord sonst gar nicht erst nach dem Link.
-      if (!profile.banner) set(profile, "banner", "0");
+      // Server-Profile leer lassen, dann nimmt Discord den Banner aus dem Hauptprofil.
+      set(profile, "banner", profile.guildId ? null : imageHash(look.banner));
       set(profile, "premiumType", 2);
     }
     else if (look.hide) set(profile, "banner", null);
+    ["bio", "pronouns"].forEach(function (key) {
+      if (look[key] || look.hide) set(profile, key, look[key] || "");
+    });
     if (look.connections) dressList(profile, "connectedAccounts", look.connections, look.hide);
     if (look.badges) dressList(profile, "badges", look.badges, look.hide);
     if (look.effect) {
@@ -284,6 +322,8 @@
       set(profile, "profileEffect", null);
       set(profile, "profileEffectId", undefined);
     }
+    if (look.frame) set(profile, "profileFrame", look.frame);
+    else if (look.hide) set(profile, "profileFrame", undefined);
   }
 
   function presentProfile(userId, profile) {
@@ -300,33 +340,162 @@
     return copy;
   }
 
-  // Zaehlt, ueber welchen Weg der Banner ersetzt wurde. Nur zur Fehlersuche.
-  var bannerHits = { Link: 0, Bild: 0 };
-  var BANNER_PATH = /\/(?:banners\/(\d+)|users\/(\d+)\/banners)\//;
+  // Zaehlt, ueber welchen Weg Bilder ersetzt wurden. Nur zur Fehlersuche.
+  var bannerHits = { Link: 0, Bild: 0, Profil: 0 };
+  var avatarHits = { Link: 0, Bild: 0, Chat: 0 };
+  // Auch Server-Banner und Server-Profilbilder: /guilds/1/users/2/avatars/...
+  var IMAGE_PATH = /\/(?:(banners|avatars)\/(\d+)|users\/(\d+)\/(banners|avatars))\//;
+
+  /** Behaelt die Form bei: Discord erwartet mal einen Link, mal { uri: Link }. */
+  function likeOld(old, url) {
+    if (Array.isArray(old)) return old.length ? [likeOld(old[0], url)] : url;
+    return old && typeof old === "object" ? Object.assign({}, old, { uri: url }) : url;
+  }
+
+  /**
+   * Ohne eigene Farben berechnet Discord den Profil-Hintergrund aus dem Profilbild
+   * und fragt dafuer ein Standbild an. Mit einem GIF bleibt der Hintergrund grau.
+   */
+  function avatarFor(look, old) {
+    var uri = String((old && old.uri) || old || "");
+    if (/\.gif(\?|$)|animated=true/.test(uri)) return look.avatar;
+    return look.avatar.replace(/(\/avatars\/\d+\/a_\w+)\.gif/, "$1.png");
+  }
+
+  function lookOf(args) {
+    var user = args[0];
+    return user && typeof user === "object" ? looks[user.id || user.userId] : looks[user];
+  }
 
   function swapBannerUrl(args, url) {
-    var look = args[0] && looks[args[0].id || args[0].userId];
+    var look = lookOf(args);
     if (!look || (!look.banner && !look.hide)) return url;
     // Nicht undefined, sonst behaelt der Patcher den echten Link.
     if (!look.banner) return null;
     bannerHits.Link++;
-    return look.banner;
+    return likeOld(url, look.banner);
   }
 
-  /** Sicherheitsnetz: Tauscht den Link erst beim Erzeugen des Bildes. */
-  function swapBannerImage(args) {
+  function swapAvatarUrl(args, url) {
+    var look = lookOf(args);
+    if (!look || !look.avatar) return url;
+    avatarHits.Link++;
+    return likeOld(url, avatarFor(look, url));
+  }
+
+  function swapAvatarSource(args, source) {
+    var look = lookOf(args);
+    if (!look || !look.avatar) return source;
+    avatarHits.Link++;
+    return { uri: avatarFor(look, source) };
+  }
+
+  /** Discord hat dieselben Funktionen in mehreren Modulen, gepatcht werden alle. */
+  function patchImageHelper(method, callback) {
+    var modules = [];
+    [[method], [method, "default"], ["getUserAvatarURL", "getDefaultAvatarURL"],
+      ["getUserAvatarURL", "getUserAvatarSource"]].forEach(function (names) {
+      var found = null;
+      try { found = metro.findByProps.apply(metro, names); } catch (e) {}
+      [found, found && found.default].forEach(function (module) {
+        if (module && typeof module[method] === "function" && modules.indexOf(module) < 0) modules.push(module);
+      });
+    });
+    if (!modules.length) throw new Error(method);
+    var undo = modules.map(function (module) { return patcher.after(method, module, callback); });
+    return function () { undo.forEach(function (unpatch) { unpatch(); }); };
+  }
+
+  /** Das eigene Bild zu einem Discord-Link, oder null, wenn er nicht gemeint ist. */
+  function swapLink(url) {
+    if (typeof url !== "string" || url.length > 600) return null;
+    var match = IMAGE_PATH.exec(url);
+    var look = match && looks[match[2] || match[3]];
+    if (!look) return null;
+    var banner = (match[1] || match[4]) === "banners";
+    var wantedUrl = banner ? look.banner : look.avatar && avatarFor(look, url);
+    if (!wantedUrl || wantedUrl === url) return null;
+    (banner ? bannerHits : avatarHits).Bild++;
+    return wantedUrl;
+  }
+
+  function swapValue(value) {
+    if (typeof value === "string") return swapLink(value);
+    if (!value || typeof value !== "object") return null;
+    if (Array.isArray(value)) {
+      if (!value.length || value.length > 4) return null;
+      var first = value[0] && typeof value[0] === "object" ? swapLink(value[0].uri) : null;
+      return first ? [Object.assign({}, value[0], { uri: first })] : null;
+    }
+    var uri = swapLink(value.uri);
+    return uri ? Object.assign({}, value, { uri: uri }) : null;
+  }
+
+  /** Sicherheitsnetz: Tauscht Links erst beim Erzeugen der Ansicht. */
+  function swapImages(args) {
     var props = args[1];
-    var uri = props && props.source && props.source.uri;
-    if (typeof uri !== "string") return;
-    var match = BANNER_PATH.exec(uri);
-    var look = match && looks[match[1] || match[2]];
-    if (!look || !look.banner || uri === look.banner) return;
-    // Der kopierte Link enthaelt die ID der anderen Person und darf so bleiben.
-    if (look === looks[ownId] && (match[1] || match[2]) !== ownId) return;
-    bannerHits.Bild++;
-    args[1] = Object.assign({}, props, { source: Object.assign({}, props.source, { uri: look.banner }) });
+    var look = ownId && looks[ownId];
+    if (!props || typeof props !== "object" || !look || (!look.banner && !look.avatar)) return;
+    if (look.banner && props.displayProfile) patchDisplayProfile(props.displayProfile);
+    var next = null;
+    for (var key in props) {
+      if (key === "children" || key === "style") continue;
+      var swapped = swapValue(props[key]);
+      if (!swapped) continue;
+      if (!next) next = Object.assign({}, props);
+      next[key] = swapped;
+    }
+    if (next) args[1] = next;
   }
 
+  /** Ersetzt Methoden, die zu einem Objekt gehoeren und dessen ID nur ueber this kennen. */
+  function patchMethod(proto, method, swap) {
+    var own = Object.getOwnPropertyDescriptor(proto, method);
+    var old = proto[method];
+    if (typeof old !== "function") return false;
+    proto[method] = function () { return swap(this, old.apply(this, arguments)); };
+    unpatches.push(function () {
+      if (own) Object.defineProperty(proto, method, own);
+      else delete proto[method];
+    });
+    return true;
+  }
+
+  // Die Profilansicht fragt ihren Banner bei einer eigenen Klasse ab, die erst mit
+  // dem ersten geoeffneten Profil auftaucht.
+  var displayPatched = null;
+
+  function patchDisplayProfile(profile) {
+    var proto = Object.getPrototypeOf(profile);
+    if (!proto || proto === Object.prototype || proto === displayPatched) return;
+    displayPatched = proto;
+    ["getBannerURL", "getPreviewBanner"].forEach(function (method) {
+      try {
+        patchMethod(proto, method, function (self, url) {
+          var look = looks[self.userId];
+          if (!look || !look.banner) return url;
+          bannerHits.Profil++;
+          return likeOld(url, look.banner);
+        });
+      } catch (e) {}
+    });
+  }
+
+  /** Nachrichten und Listen fragen das Profilbild direkt beim Nutzerobjekt ab. */
+  function patchAvatarMethods() {
+    var proto = Object.getPrototypeOf(userStore().getCurrentUser());
+    var found = [["getAvatarURL", false], ["getAvatarSource", true]].filter(function (entry) {
+      return patchMethod(proto, entry[0], function (self, old) {
+        var look = looks[self.id];
+        if (!look || !look.avatar) return old;
+        avatarHits.Link++;
+        var url = avatarFor(look, old);
+        return entry[1] ? { uri: url } : likeOld(old, url);
+      });
+    });
+    if (!found.length) throw new Error("getAvatarURL");
+    return function () {};
+  }
   function undress() {
     for (var i = changed.length - 1; i >= 0; i--) changed[i].target[changed[i].key] = changed[i].value;
     changed = [];
@@ -425,6 +594,14 @@
     return CDN + "banners/" + id + "/" + hash + (hash.indexOf("a_") === 0 ? ".gif" : ".png") + "?size=600";
   }
 
+  function avatarLink(id, hash) {
+    if (typeof hash === "string" && /^\w{2,}$/.test(hash)) {
+      return CDN + "avatars/" + id + "/" + hash + (hash.indexOf("a_") === 0 ? ".gif" : ".png") + "?size=256";
+    }
+    // Ohne eigenes Bild vergibt Discord eins von sechs, je nach User-ID.
+    return CDN + "embed/avatars/" + Math.floor(Number(id) / 4194304) % 6 + ".png";
+  }
+
   /**
    * Verlauf und Banner gibt es nur mit vollem Nitro (2). Ohne Nitro liefert Discord
    * 0 oder null. Nur wenn die Angabe ganz fehlt, zaehlt, was im Profil steht.
@@ -438,16 +615,22 @@
     var user = userStore().getUser(id);
     var profile = metro.findByStoreName("UserProfileStore").getUserProfile(id);
     if (!user || !profile || !Array.isArray(profile.badges)) return null;
+    var banner = (looks[id] && looks[id].banner) || bannerLink(id, profile.banner || user.banner);
     return {
+      avatar: (looks[id] && looks[id].avatar) || avatarLink(id, user.avatar),
+      bio: profile.bio,
+      pronouns: profile.pronouns,
+      anyBanner: banner,
       globalName: user.globalName,
       username: user.username,
       deco: user.avatarDecorationData,
       plate: user.collectibles && user.collectibles.nameplate,
       effect: profile.profileEffect,
+      frame: profile.profileFrame,
       colors: nitroOnly(profile.themeColors, profile.premiumType),
       accent: profile.accentColor,
       premium: profile.premiumType,
-      banner: (looks[id] && looks[id].banner) || nitroOnly(bannerLink(id, profile.banner || user.banner), profile.premiumType),
+      banner: looks[id] || user.bot ? banner : nitroOnly(banner, profile.premiumType),
       badges: profile.badges,
       connections: profile.connectedAccounts
     };
@@ -460,16 +643,27 @@
     }
     return metro.findByProps("getAPIBaseURL", "get").get({ url: "/users/" + id + "/profile" }).then(function (response) {
       var body = response.body || {}, user = body.user || {}, profile = body.user_profile || {};
+      var banner = bannerLink(id, profile.banner || user.banner);
+      function collectible(type) {
+        return camel((Array.isArray(profile.collectibles) ? profile.collectibles : []).filter(function (item) {
+          return item && item.type === type;
+        })[0]);
+      }
       return {
+        avatar: avatarLink(id, user.avatar),
+        bio: profile.bio || user.bio,
+        pronouns: profile.pronouns,
+        anyBanner: banner,
         globalName: user.global_name,
         username: user.username,
         deco: camel(user.avatar_decoration_data),
         plate: camel(user.collectibles && user.collectibles.nameplate),
-        effect: camel(profile.profile_effect),
+        effect: collectible(1) || camel(profile.profile_effect),
+        frame: collectible(3),
         colors: nitroOnly(profile.theme_colors, body.premium_type),
         accent: profile.accent_color,
         premium: body.premium_type,
-        banner: nitroOnly(bannerLink(id, profile.banner || user.banner), body.premium_type),
+        banner: user.bot ? banner : nitroOnly(banner, body.premium_type),
         badges: body.badges,
         connections: body.connected_accounts
       };
@@ -505,7 +699,7 @@
       !only || only === "activity" ? readHistory(id) : null
     ]).then(function (results) {
       var source = results[0], history = results[1];
-      var look = cleanLook(only ? { banner: only === "banner" ? source.banner : null } : source);
+      var look = cleanLook(only ? { banner: only === "banner" ? source.anyBanner : null } : source);
       var badges = only && only !== "badges" ? [] : cleanBadges(source.badges);
       var connections = only ? [] : cleanConnections(source.connections);
       var extra = readExtra(id, only);
@@ -515,7 +709,7 @@
         storage.hideReal = "1";
       }
       if (look.banner) storage.banner = look.banner;
-      if (look.colors) storage.colors = look.colors.map(hex).join(" ");
+      if (look.colors && look.colors.indexOf(null) < 0) storage.colors = look.colors.map(hex).join(" ");
       if (badges.length) storage.badges = JSON.stringify({ list: cleanBadges(ownBadges().concat(badges)) });
       if (connections.length) {
         storage.connections = JSON.stringify({ list: cleanConnections(ownConnections().concat(connections)) });
@@ -866,10 +1060,15 @@
   function colorInfo() {
     try {
       var profile = metro.findByStoreName("UserProfileStore").getUserProfile(ownId);
-      return "Nitro " + profile.premiumType + ", Verlauf " + (profile.themeColors || "keiner") +
+      return "Nitro " + profile.premiumType + ", Verlauf " +
+        (profile.themeColors || (profile.premiumType === 2 ? "aus dem Profilbild" : "keiner")) +
         ", Farbe " + profile.accentColor + ", Banner " + (profile.banner ? "ja" : "nein") +
         ", Nutzer-Nitro " + userStore().getUser(ownId).premiumType;
     } catch (e) { return "Profil noch nicht geladen"; }
+  }
+
+  function hits(counts) {
+    return Object.keys(counts).map(function (key) { return key + " " + counts[key] + "x"; }).join(", ");
   }
 
   function activityLabel(activity) {
@@ -910,16 +1109,13 @@
         return presentProfile(args[0], profile);
       });
     });
-    tryPatch("Banner", function () {
-      return patcher.after("getUserBannerURL", metro.findByProps("getUserBannerURL"), swapBannerUrl);
-    });
-    // Discord exportiert die Funktion doppelt, aufgerufen wird meist diese hier.
-    tryPatch("Banner (Modul)", function () {
-      return patcher.after("getUserBannerURL", metro.findByProps("getUserBannerURL", "default"), swapBannerUrl);
-    });
+    tryPatch("Banner", function () { return patchImageHelper("getUserBannerURL", swapBannerUrl); });
+    tryPatch("Profilbild", function () { return patchImageHelper("getUserAvatarURL", swapAvatarUrl); });
+    tryPatch("Profilbild (Quelle)", function () { return patchImageHelper("getUserAvatarSource", swapAvatarSource); });
+    tryPatch("Profilbild (Nutzer)", patchAvatarMethods);
     ["jsx", "jsxs"].forEach(function (name) {
-      tryPatch("Banner-Bild (" + name + ")", function () {
-        return patcher.before(name, metro.findByProps("jsx", "jsxs"), swapBannerImage);
+      tryPatch("Bilder (" + name + ")", function () {
+        return patcher.before(name, metro.findByProps("jsx", "jsxs"), swapImages);
       });
     });
     tryPatch("Name überall", function () {
@@ -1010,6 +1206,14 @@
     function setting(key, placeholder) {
       return field(storage[key], placeholder, function (value) { storage[key] = value; refresh(); });
     }
+    /** Beim Tippen ungueltige Zwischenstaende stehen lassen, angewendet wird nur Gueltiges. */
+    function lookField(key, placeholder) {
+      return field(ownLook()[key] || "", placeholder, function (value) {
+        var change = {};
+        change[key] = value || null;
+        saveLook(change);
+      });
+    }
     function button(label, action, on, big) {
       return h(RN.TouchableOpacity, {
         key: label, onPress: action,
@@ -1074,8 +1278,12 @@
         refresh();
       }));
     });
+    if (look.avatar) chips.push(chip("avatar", "Profilbild", look.avatar, dropLook("avatar")));
+    if (look.bio) chips.push(chip("bio", "Bio", null, dropLook("bio")));
+    if (look.pronouns) chips.push(chip("pronouns", "Pronomen: " + look.pronouns, null, dropLook("pronouns")));
     if (look.deco) chips.push(chip("deco", "Rahmen", CDN + "avatar-decoration-presets/" + look.deco.asset + ".png?size=96&passthrough=false", dropLook("deco")));
     if (look.plate) chips.push(chip("plate", "Nameplate", CDN + "assets/collectibles/" + look.plate.asset + "static.png", dropLook("plate")));
+    if (look.frame) chips.push(chip("frame", "Profilrahmen", null, dropLook("frame")));
     if (look.effect) chips.push(chip("effect", "Profileffekt", look.effect.thumbnailPreviewSrc, dropLook("effect")));
     if (look.colors) chips.push(chip("colors", "Farbverlauf", null, dropLook("colors")));
     else if (look.accent !== undefined) chips.push(chip("accent", "Profilfarbe", null, dropLook("accent")));
@@ -1144,6 +1352,8 @@
           text("Username (leer = nicht ändern)"), setting("fakeUsername", "cooler_name"),
           text("Join-Datum (leer = nicht ändern)"), setting("fakeDate", "Nov 1, 2008"),
           dateWrong ? text("Datum nicht erkannt. Beispiel: Nov 1, 2008", "#f23f43") : null,
+          text("Pronomen (leer = nicht ändern)"), lookField("pronouns", "er/ihm"),
+          text("Bio (leer = nicht ändern)"), lookField("bio", "Über mich"),
           text("Wunsch-ID beim Kopieren"), setting("fakeId", DEFAULT_ID),
           idWrong ? null : text("Deine echte User-ID"),
           idWrong ? null : setting("realId", "17 bis 20 Ziffern")
@@ -1185,8 +1395,9 @@
         ];
       }),
 
-      section("paint", "Farben und Banner-Link", function () {
+      section("paint", "Farben, Banner und Profilbild", function () {
         return [
+          text("Profilbild-Link (https)"), lookField("avatar", "https://..."),
           text("Zwei Profilfarben"),
           field(storage.colors, "#5865F2 #EB459E", function (value) {
             storage.colors = value;
@@ -1221,7 +1432,8 @@
         return [text(Object.keys(status).map(function (key) {
           return (status[key] ? "OK: " : "FEHLT: ") + key;
         }).join("\n") + (chatFields ? "\nChat-Felder: " + chatFields : "") +
-          "\nFarben: " + colorInfo() + "\nBanner: Link " + bannerHits.Link + "x, Bild " + bannerHits.Bild + "x")];
+          "\nFarben: " + colorInfo() + "\nBanner: " + hits(bannerHits) + "\nProfilbild: " + hits(avatarHits) +
+          "\nGewählt: " + (Object.keys(look).join(", ") || "nichts") + "\nVersion: " + VERSION)];
       })
     );
   }
@@ -1242,6 +1454,7 @@
     onUnload: function () {
       unpatches.forEach(function (unpatch) { unpatch(); });
       unpatches = [];
+      displayPatched = null;
       restore();
       undress();
       looks = {};
