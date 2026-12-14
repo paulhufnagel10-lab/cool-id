@@ -142,7 +142,12 @@
   function dressUser(user) {
     var look = user && looks[user.id];
     if (!look) return;
-    if (look.deco) set(user, "avatarDecorationData", look.deco);
+    if (look.deco) {
+      set(user, "avatarDecorationData", look.deco);
+      if (Object.prototype.hasOwnProperty.call(user, "avatarDecoration")) {
+        set(user, "avatarDecoration", look.deco);
+      }
+    }
     if (look.plate && (!look.collectibles || user.collectibles !== look.collectibles)) {
       look.collectibles = Object.assign({}, user.collectibles, { nameplate: look.plate });
       set(user, "collectibles", look.collectibles);
@@ -166,20 +171,88 @@
     return CDN + "avatar-decoration-presets/" + deco.asset + ".png?size=96&passthrough=true";
   }
 
-  /** Chat-Zeilen enthalten fertige Links statt Nutzerdaten. */
-  function dressRow(message) {
-    if (!message) return;
-    var fields = Object.keys(message).filter(function (key) { return /avatar|decoration/i.test(key); });
-    if (!chatFields && fields.length) chatFields = fields.join(", ");
-    var look = looks[message.authorId];
-    if (!look || !look.deco) return;
-    var links = fields.filter(function (key) {
-      return /decoration.*ur[il]$/i.test(key) && (message[key] == null || typeof message[key] === "string");
+  /**
+   * Chat-Zeilen enthalten fertige Links statt Nutzerdaten. Zitierte Nachrichten
+   * stecken darin verschachtelt und haben ihren eigenen Absender.
+   */
+  function dressRow(message, author, depth) {
+    if (!message || typeof message !== "object") return;
+    depth = depth || 0;
+    author = message.authorId || author;
+    var look = looks[author];
+    var direct = false;
+    Object.keys(message).forEach(function (key) {
+      var value = message[key];
+      if (/decoration.*ur[il]$/i.test(key) && (value == null || typeof value === "string")) {
+        direct = true;
+        if (look && look.deco) message[key] = decoUrl(look.deco, value);
+      } else if (typeof value === "string" && look && look.deco && value.length < 400 && DECO_PATH.test(value)) {
+        direct = true;
+        message[key] = decoUrl(look.deco, value);
+      } else if (value && typeof value === "object" && depth < 3) {
+        dressRow(value, author, depth + 1);
+      }
     });
-    if (!links.length) links = ["avatarDecorationURL"];
-    links.forEach(function (key) { message[key] = decoUrl(look.deco, message[key]); });
+    if (depth) return;
+    if (!chatFields) {
+      chatFields = Object.keys(message).filter(function (key) {
+        return /avatar|decoration/i.test(key);
+      }).join(", ");
+    }
+    if (look && look.deco && !direct) message.avatarDecorationURL = decoUrl(look.deco);
   }
 
+  /** Letzte Station vor Androids eigener Chat-Ansicht. */
+  function dressNativeRows(args) {
+    for (var i = 0; i < args.length; i++) {
+      var json = args[i];
+      if (typeof json !== "string" || json.charAt(0) !== "[") continue;
+      var relevant = Object.keys(looks).some(function (id) { return json.indexOf(id) >= 0; });
+      if (!relevant) continue;
+      try {
+        var rows = JSON.parse(json);
+        rows.forEach(function (row) { dressRow(row && row.message); });
+        args[i] = JSON.stringify(rows);
+      } catch (e) {}
+    }
+  }
+
+  /**
+   * Listen merken sich den Nutzer und zeichnen nur neu, wenn sie ein anderes Objekt
+   * bekommen. Deshalb gibt es nach jeder Aenderung genau eine frische Kopie.
+   */
+  var copies = new WeakMap();
+
+  function present(user) {
+    if (!user) return user;
+    rename(user);
+    dressUser(user);
+    if (!looks[user.id]) return user;
+    var copy = copies.get(user);
+    if (!copy) {
+      copy = Object.create(Object.getPrototypeOf(user), Object.getOwnPropertyDescriptors(user));
+      copies.set(user, copy);
+      copies.set(copy, copy);
+    }
+    return copy;
+  }
+
+  /** Gilt fuer alle Nutzerobjekte, auch fuer die Kopien in Nachrichten und Listen. */
+  function patchGetter(key, pick) {
+    var proto = Object.getPrototypeOf(userStore().getCurrentUser());
+    var old = Object.getOwnPropertyDescriptor(proto, key);
+    if (!old || !old.get || !old.configurable) throw new Error(key);
+    Object.defineProperty(proto, key, {
+      configurable: true,
+      enumerable: old.enumerable,
+      set: old.set,
+      get: function () {
+        var look = looks[this.id];
+        return (look && pick(look)) || old.get.call(this);
+      }
+    });
+    return function () { Object.defineProperty(proto, key, old); };
+  }
   function dressProfile(userId, profile) {
     var look = profile && looks[userId];
     if (!look) return;
@@ -189,10 +262,54 @@
       // Nur im Profil: Ohne diesen Wert zeichnet Discord keine Profilfarben.
       set(profile, "premiumType", 2);
     }
+    if (look.banner) {
+      // Ohne eigenen Banner fragt Discord sonst gar nicht erst nach dem Link.
+      if (!profile.banner) set(profile, "banner", "0");
+      set(profile, "premiumType", 2);
+    }
     if (look.effect) {
       set(profile, "profileEffect", look.effect);
       set(profile, "profileEffectId", look.effect.id || look.effect.skuId);
     }
+  }
+
+  function presentProfile(userId, profile) {
+    dressProfile(userId, profile);
+    if (!profile || !looks[userId]) return profile;
+    var copy = copies.get(profile);
+    // Discord kann Profile auch direkt aendern, dann ist die Kopie veraltet.
+    var stale = copy && Object.keys(profile).some(function (key) { return copy[key] !== profile[key]; });
+    if (!copy || stale) {
+      copy = Object.create(Object.getPrototypeOf(profile), Object.getOwnPropertyDescriptors(profile));
+      copies.set(profile, copy);
+      copies.set(copy, copy);
+    }
+    return copy;
+  }
+
+  // Zaehlt, ueber welchen Weg der Banner ersetzt wurde. Nur zur Fehlersuche.
+  var bannerHits = { Link: 0, Bild: 0 };
+  var BANNER_PATH = /\/(?:banners\/(\d+)|users\/(\d+)\/banners)\//;
+
+  function swapBannerUrl(args, url) {
+    var look = args[0] && looks[args[0].id || args[0].userId];
+    if (!look || !look.banner) return url;
+    bannerHits.Link++;
+    return look.banner;
+  }
+
+  /** Sicherheitsnetz: Tauscht den Link erst beim Erzeugen des Bildes. */
+  function swapBannerImage(args) {
+    var props = args[1];
+    var uri = props && props.source && props.source.uri;
+    if (typeof uri !== "string") return;
+    var match = BANNER_PATH.exec(uri);
+    var look = match && looks[match[1] || match[2]];
+    if (!look || !look.banner || uri === look.banner) return;
+    // Der kopierte Link enthaelt die ID der anderen Person und darf so bleiben.
+    if (look === looks[ownId] && (match[1] || match[2]) !== ownId) return;
+    bannerHits.Bild++;
+    args[1] = Object.assign({}, props, { source: Object.assign({}, props.source, { uri: look.banner }) });
   }
 
   function undress() {
@@ -203,6 +320,7 @@
   function refreshLooks() {
     undress();
     looks = {};
+    copies = new WeakMap();
     Object.keys(shared).forEach(function (id) {
       if (/^\d{17,20}$/.test(id)) looks[id] = cleanLook(shared[id]);
     });
@@ -225,6 +343,8 @@
       .then(function (list) {
         if (!loaded) return;
         shared = list && typeof list === "object" ? list : {};
+        // Beim naechsten Start sofort da, noch bevor das Netz antwortet.
+        storage.shared = JSON.stringify(shared);
         refreshLooks();
       })
       .catch(function () {});
@@ -297,20 +417,56 @@
     refreshLooks();
   }
 
+  function bannerOf(id, user, profile) {
+    var hash = (profile && profile.banner) || (user && user.banner);
+    if (looks[id] && looks[id].banner) return looks[id].banner;
+    return bannerLink(id, hash);
+  }
+
+  function bannerLink(id, hash) {
+    if (typeof hash !== "string" || !/^\w+$/.test(hash)) return null;
+    return CDN + "banners/" + id + "/" + hash + (hash.indexOf("a_") === 0 ? ".gif" : ".png") + "?size=600";
+  }
+
   /** Uebernimmt Cosmetics, die Discord von einer anderen Person schon geladen hat. */
-  function copyFrom(id) {
+  function copyFrom(id, onlyBanner) {
     var user = userStore().getUser(id);
     var profile = metro.findByStoreName("UserProfileStore").getUserProfile(id);
     if (!user) return false;
+    var banner = bannerOf(id, user, profile);
+    if (onlyBanner) {
+      if (!banner) return false;
+      storage.banner = banner;
+      saveLook({ banner: banner });
+      return true;
+    }
     var plate = user.collectibles && user.collectibles.nameplate;
     var effect = profile && profile.profileEffect;
     var look = cleanLook({
       deco: user.avatarDecorationData, plate: plate, effect: effect,
-      colors: profile && profile.themeColors
+      colors: profile && profile.themeColors, banner: banner
     });
     if (!Object.keys(look).length) return false;
+    if (look.banner) storage.banner = look.banner;
+    if (look.colors) {
+      storage.colors = look.colors.map(function (color) {
+        return "#" + ("00000" + color.toString(16)).slice(-6).toUpperCase();
+      }).join(" ");
+    }
     saveLook(look);
     return true;
+  }
+
+  /** Holt den Banner von Discord, falls das Profil noch nicht geladen war. */
+  function fetchBanner(id) {
+    if (!/^\d{17,20}$/.test(id)) return Promise.resolve(false);
+    return metro.findByProps("getAPIBaseURL", "get").get({ url: "/users/" + id }).then(function (response) {
+      var banner = bannerLink(id, response.body && response.body.banner);
+      if (!banner) return false;
+      storage.banner = banner;
+      saveLook({ banner: banner });
+      return true;
+    });
   }
 
   function sharedJson() {
@@ -406,13 +562,26 @@
         storage.banner = value;
         saveLook({ banner: value.trim() || null });
       }),
-      text("Cosmetics einer anderen Person übernehmen: erst ihr Profil öffnen, dann ihre User-ID eintragen"),
+      text("Cosmetics und Banner einer anderen Person übernehmen: erst ihr Profil öffnen, dann ihre User-ID eintragen"),
       field(person, "User-ID", setPerson),
-      button("Übernehmen", function () {
-        var ok = false;
-        try { ok = copyFrom(person.trim()); } catch (e) {}
-        setNote(ok ? "Übernommen." : "Nichts gefunden. Öffne zuerst das Profil der Person.");
-      }),
+      row([["Alles übernehmen", false], ["Nur Banner übernehmen", true]].map(function (entry) {
+        return button(entry[0], function () {
+          var id = person.trim();
+          var ok = false;
+          var before = storage.banner;
+          try { ok = copyFrom(id, entry[1]); } catch (e) {}
+          function done(banner) {
+            if (banner) setNote("Übernommen, mit Banner.");
+            else if (ok) setNote("Übernommen. Die Person hat keinen Banner.");
+            else setNote(entry[1] ? "Die Person hat keinen Banner." : "Nichts gefunden. Öffne zuerst das Profil der Person.");
+          }
+          if (ok && (entry[1] || storage.banner !== before)) return done(true);
+          setNote("Suche Banner ...");
+          Promise.resolve().then(function () { return fetchBanner(id); }).then(done).catch(function () {
+            setNote((ok ? "Übernommen, aber der" : "Der") + " Banner konnte nicht geladen werden.");
+          });
+        });
+      })),
       text("Damit andere mit diesem Plugin deinen Look sehen: kopieren und in cosmetics.json auf GitHub einfügen"),
       button("Für andere kopieren", function () {
         if (!ownId) return setNote("Trage zuerst deine echte User-ID ein.");
@@ -441,29 +610,34 @@
     });
     tryPatch("Eigener Nutzer", function () {
       return patcher.after("getCurrentUser", userStore(), function (args, user) {
-        rename(user);
+        return present(user);
       });
     });
     tryPatch("Profil-Cosmetics", function () {
       return patcher.after("getUserProfile", metro.findByStoreName("UserProfileStore"), function (args, profile) {
-        dressProfile(args[0], profile);
+        return presentProfile(args[0], profile);
       });
     });
     tryPatch("Server-Profil-Cosmetics", function () {
       return patcher.after("getGuildMemberProfile", metro.findByStoreName("UserProfileStore"), function (args, profile) {
-        dressProfile(args[0], profile);
+        return presentProfile(args[0], profile);
       });
     });
     tryPatch("Banner", function () {
-      return patcher.after("getUserBannerURL", metro.findByProps("getUserBannerURL"), function (args, url) {
-        var look = args[0] && looks[args[0].id];
-        return look && look.banner ? look.banner : url;
+      return patcher.after("getUserBannerURL", metro.findByProps("getUserBannerURL"), swapBannerUrl);
+    });
+    // Discord exportiert die Funktion doppelt, aufgerufen wird meist diese hier.
+    tryPatch("Banner (Modul)", function () {
+      return patcher.after("getUserBannerURL", metro.findByProps("getUserBannerURL", "default"), swapBannerUrl);
+    });
+    ["jsx", "jsxs"].forEach(function (name) {
+      tryPatch("Banner-Bild (" + name + ")", function () {
+        return patcher.before(name, metro.findByProps("jsx", "jsxs"), swapBannerImage);
       });
     });
     tryPatch("Name überall", function () {
       return patcher.after("getUser", userStore(), function (args, user) {
-        rename(user);
-        dressUser(user);
+        return present(user);
       });
     });
     tryPatch("Name auf Servern", function () {
@@ -490,6 +664,16 @@
       return patcher.after("generate", metro.findByName("RowManager").prototype, function (args, row) {
         dressRow(row && row.message);
       });
+    });
+    tryPatch("Rahmen im Chat (direkt)", function () {
+      var native = (RN.NativeModules && RN.NativeModules.DCDChatManager) || metro.findByProps("updateRows");
+      return patcher.before("updateRows", native, dressNativeRows);
+    });
+    tryPatch("Rahmen in Listen", function () {
+      return patchGetter("avatarDecoration", function (look) { return look.deco; });
+    });
+    tryPatch("Nameplate in Listen", function () {
+      return patchGetter("nameplate", function (look) { return look.plate; });
     });
     tryPatch("Join-Datum", function () {
       return patcher.after("extractTimestamp", metro.findByProps("extractTimestamp"), function (args, time) {
@@ -543,17 +727,20 @@
       }),
       text(Object.keys(status).map(function (name) {
         return (status[name] ? "OK: " : "FEHLT: ") + name;
-      }).join("\n") + (chatFields ? "\nChat-Felder: " + chatFields : ""))
+      }).join("\n") + (chatFields ? "\nChat-Felder: " + chatFields : "") +
+        "\nBanner: " + (looks[ownId] && looks[ownId].banner ? "gesetzt" : "nicht gesetzt") +
+        ", Link " + bannerHits.Link + "x, Bild " + bannerHits.Bild + "x")
     );
   }
 
   return {
     onLoad: function () {
       if (typeof storage.fakeId !== "string") storage.fakeId = DEFAULT_ID;
-      ["realId", "fakeName", "fakeUsername", "fakeDate", "look", "colors", "banner"].forEach(function (key) {
+      ["realId", "fakeName", "fakeUsername", "fakeDate", "look", "colors", "banner", "shared"].forEach(function (key) {
         if (typeof storage[key] !== "string") storage[key] = "";
       });
       loaded = true;
+      shared = parse(storage.shared);
       patchAll();
       refresh();
       loadShared();
@@ -565,6 +752,7 @@
       restore();
       undress();
       looks = {};
+      copies = new WeakMap();
       try { userStore().emitChange(); } catch (e) {}
     },
     settings: Settings
