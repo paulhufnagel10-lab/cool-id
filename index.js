@@ -2,7 +2,7 @@
   // Der Loader fuehrt "return <diese Datei>" aus: Die Datei muss deshalb direkt
   // mit dem Ausdruck beginnen und darf nicht mit einem Semikolon enden.
   // Steht in der Diagnose, damit man sieht, ob ein Update angekommen ist.
-  var VERSION = "3.2";
+  var VERSION = "3.3";
   var DEFAULT_ID = "1234";
   var metro = vendetta.metro;
   var patcher = vendetta.patcher;
@@ -704,6 +704,204 @@
     });
   }
 
+  // ---- Farben aus dem Profilbild ---------------------------------------
+  // Wer Nitro hat, aber keine Farben gewaehlt hat, bekommt seinen Verlauf von Discord
+  // aus dem Profilbild. Bei kopierten Bildern klappt das am Handy nicht zuverlaessig,
+  // deshalb werden die Farben beim Kopieren selbst berechnet und fest gespeichert.
+
+  /** Entpackt die Bilddaten eines PNG (Deflate, RFC 1951). */
+  function inflate(data) {
+    var out = [], pos = 2, bitBuffer = 0, bitCount = 0;
+    var LENGTH = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+    var LENGTH_BITS = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+    var DISTANCE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073,
+      4097, 6145, 8193, 12289, 16385, 24577];
+    var ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+    function bits(need) {
+      while (bitCount < need) {
+        if (pos >= data.length) throw new Error("png");
+        bitBuffer |= data[pos++] << bitCount;
+        bitCount += 8;
+      }
+      var value = bitBuffer & ((1 << need) - 1);
+      bitBuffer >>>= need;
+      bitCount -= need;
+      return value;
+    }
+    function table(lengths) {
+      var count = [], offsets = [0, 0], symbols = [], i;
+      for (i = 0; i < 16; i++) count[i] = 0;
+      lengths.forEach(function (length) { count[length]++; });
+      count[0] = 0;
+      for (i = 1; i < 15; i++) offsets[i + 1] = offsets[i] + count[i];
+      lengths.forEach(function (length, symbol) { if (length) symbols[offsets[length]++] = symbol; });
+      return { count: count, symbols: symbols };
+    }
+    function symbol(codes) {
+      var code = 0, first = 0, index = 0;
+      for (var length = 1; length < 16; length++) {
+        code |= bits(1);
+        var count = codes.count[length];
+        if (code - count < first) return codes.symbols[index + code - first];
+        index += count;
+        first = (first + count) << 1;
+        code <<= 1;
+      }
+      throw new Error("png");
+    }
+    function fill(list, value, times) {
+      while (times-- > 0) list.push(value);
+      return list;
+    }
+
+    var last = 0;
+    while (!last) {
+      last = bits(1);
+      var kind = bits(2), literals, distances;
+      if (kind === 0) {
+        bitBuffer = bitCount = 0;
+        var size = data[pos] | (data[pos + 1] << 8);
+        pos += 4;
+        if (pos + size > data.length) throw new Error("png");
+        while (size--) out.push(data[pos++]);
+        continue;
+      }
+      if (kind === 3) throw new Error("png");
+      if (kind === 1) {
+        literals = table(fill(fill(fill(fill([], 8, 144), 9, 112), 7, 24), 8, 8));
+        distances = table(fill([], 5, 30));
+      } else {
+        var literalCount = bits(5) + 257, distanceCount = bits(5) + 1, codeCount = bits(4) + 4;
+        var lengths = fill([], 0, 19), i;
+        for (i = 0; i < codeCount; i++) lengths[ORDER[i]] = bits(3);
+        var codes = table(lengths);
+        lengths = [];
+        while (lengths.length < literalCount + distanceCount) {
+          var next = symbol(codes);
+          if (next < 16) lengths.push(next);
+          else if (next === 16) fill(lengths, lengths[lengths.length - 1], 3 + bits(2));
+          else fill(lengths, 0, next === 17 ? 3 + bits(3) : 11 + bits(7));
+        }
+        literals = table(lengths.slice(0, literalCount));
+        distances = table(lengths.slice(literalCount));
+      }
+      for (var value = symbol(literals); value !== 256; value = symbol(literals)) {
+        if (value < 256) { out.push(value); continue; }
+        var length = LENGTH[value - 257] + bits(LENGTH_BITS[value - 257]);
+        var code = symbol(distances);
+        var from = out.length - DISTANCE[code] - bits(code < 4 ? 0 : (code >> 1) - 1);
+        if (!(from >= 0)) throw new Error("png");
+        while (length--) out.push(out[from++]);
+      }
+    }
+    return out;
+  }
+
+  /** Ruft visit(rot, gruen, blau, deckkraft) fuer jeden Bildpunkt auf. */
+  function readPng(data, visit) {
+    function number(at) { return ((data[at] << 24) | (data[at + 1] << 16) | (data[at + 2] << 8) | data[at + 3]) >>> 0; }
+    if (number(0) !== 0x89504e47) throw new Error("png");
+    var width = number(16), height = number(20), depth = data[24], type = data[25];
+    var channels = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[type];
+    if (!channels || data[28] || !width || !height || width * height > 300000) throw new Error("png");
+    var packed = [], palette = 0, alpha = 0, alphaSize = 0;
+    for (var at = 8; at + 8 <= data.length; at += number(at) + 12) {
+      var name = number(at + 4), size = number(at);
+      if (name === 0x49444154) for (var i = 0; i < size; i++) packed.push(data[at + 8 + i]);
+      if (name === 0x504c5445) palette = at + 8;
+      if (name === 0x74524e53) { alpha = at + 8; alphaSize = size; }
+    }
+    var raw = inflate(packed), step = Math.max(1, (channels * depth) >> 3);
+    var rowSize = Math.ceil(width * channels * depth / 8), above = [], pos = 0;
+    for (var y = 0; y < height; y++) {
+      var filter = raw[pos++], line = [];
+      for (var x = 0; x < rowSize; x++) {
+        var left = line[x - step] || 0, up = above[x] || 0, corner = above[x - step] || 0, guess = 0;
+        if (filter === 1) guess = left;
+        else if (filter === 2) guess = up;
+        else if (filter === 3) guess = (left + up) >> 1;
+        else if (filter === 4) {
+          var a = Math.abs(up - corner), b = Math.abs(left - corner), c = Math.abs(left + up - 2 * corner);
+          guess = a <= b && a <= c ? left : b <= c ? up : corner;
+        }
+        line.push((raw[pos++] + guess) & 255);
+      }
+      above = line;
+      for (var column = 0; column < width; column++) {
+        var read = function (channel) {
+          var index = column * channels + channel;
+          if (depth === 16) return line[index * 2];
+          if (depth === 8) return line[index];
+          var bit = index * depth, value = (line[bit >> 3] >> (8 - depth - (bit & 7))) & ((1 << depth) - 1);
+          return type === 3 ? value : Math.round(value * 255 / ((1 << depth) - 1));
+        };
+        var first = read(0);
+        if (type === 3) {
+          visit(data[palette + first * 3], data[palette + first * 3 + 1], data[palette + first * 3 + 2],
+            first < alphaSize ? data[alpha + first] : 255);
+        } else if (channels < 3) visit(first, first, first, channels === 2 ? read(1) : 255);
+        else visit(first, read(1), read(2), channels === 4 ? read(3) : 255);
+      }
+    }
+  }
+
+  /** Die zwei haeufigsten Farben. Wie bei Discord zaehlen Weiss und Durchsichtiges nicht. */
+  function mainColors(data) {
+    var groups = {};
+    readPng(data, function (r, g, b, alpha) {
+      if (alpha < 125 || (r > 250 && g > 250 && b > 250)) return;
+      var key = (r >> 4) + "," + (g >> 4) + "," + (b >> 4);
+      var group = groups[key] || (groups[key] = { count: 0, r: 0, g: 0, b: 0 });
+      group.count++; group.r += r; group.g += g; group.b += b;
+    });
+    var list = Object.keys(groups).map(function (key) {
+      var group = groups[key];
+      return {
+        count: group.count, r: Math.round(group.r / group.count),
+        g: Math.round(group.g / group.count), b: Math.round(group.b / group.count)
+      };
+    }).sort(function (a, b) { return b.count - a.count; });
+    if (!list.length) return [0, 0];
+    var first = list[0];
+    // Fast gleiche Toene ergeben keinen sichtbaren Verlauf.
+    var second = list.filter(function (color) {
+      return Math.abs(color.r - first.r) + Math.abs(color.g - first.g) + Math.abs(color.b - first.b) > 60;
+    })[0] || list[1] || first;
+    return [first, second].map(function (color) { return (color.r << 16) | (color.g << 8) | color.b; });
+  }
+
+  /** Laedt das Profilbild klein und als Standbild von Discord. Liefert null, wenn es nicht geht. */
+  function avatarColors(url) {
+    return new Promise(function (resolve) {
+      var request = new XMLHttpRequest();
+      request.onload = function () {
+        try { resolve(mainColors(new Uint8Array(request.response))); } catch (e) { resolve(null); }
+      };
+      request.onerror = request.ontimeout = function () { resolve(null); };
+      request.open("GET", url.replace(/\.gif/, ".png").replace(/size=\d+/, "size=32"));
+      request.responseType = "arraybuffer";
+      request.timeout = 8000;
+      request.send();
+    }).catch(function () { return null; });
+  }
+
+  /** Ergaenzt fehlende Farben. Wer kein volles Nitro hat, bleibt unveraendert. */
+  function fillColors(source) {
+    var own = source.colors || [];
+    function result(info, colors) {
+      return Object.assign({}, source, { colorSource: info }, colors ? { colors: colors } : {});
+    }
+    if (own[0] != null && own[1] != null) return Promise.resolve(result("eigene Farben"));
+    if (source.premium !== 2) return Promise.resolve(result("kein Nitro"));
+    return avatarColors(source.avatar).then(function (found) {
+      if (!found) return result("Profilbild nicht lesbar");
+      return result("aus dem Profilbild berechnet", found.map(function (color, index) {
+        return own[index] != null ? own[index] : color;
+      }));
+    });
+  }
+
   /** Das Erstellungsdatum steckt in jeder Discord-ID. Format: 13.5.2015 */
   function joinDate(id) {
     var date = new Date(Math.floor(Number(id) / 4194304) + 1420070400000);
@@ -712,12 +910,24 @@
 
   /** Liefert die Anzahl der uebernommenen Angaben. */
   function copyIdentity(id, source) {
+    // Die eigene Wunsch-ID merken, damit sie nach dem Entfernen wieder gilt.
+    storage.wishId = storage.fakeId;
+    storage.fakeId = storage.copiedId = id;
     storage.fakeDate = joinDate(id);
-    if (!source.username) return 1;
+    if (!source.username) return 2;
     storage.fakeUsername = source.username;
     // Ohne eigenen Anzeigenamen zeigt Discord den Username.
     storage.fakeName = source.globalName || source.username;
-    return 3;
+    return 4;
+  }
+
+  function idIsCopied() {
+    return !!storage.copiedId && storage.fakeId === storage.copiedId;
+  }
+
+  function dropCopiedId() {
+    if (idIsCopied()) storage.fakeId = storage.wishId || DEFAULT_ID;
+    storage.copiedId = storage.wishId = "";
   }
 
   /**
@@ -729,7 +939,9 @@
     if (!/^\d{17,20}$/.test(id)) return Promise.resolve(0);
     var loadedAlready = loadedProfile(id);
     return Promise.all([
-      loadedAlready || fetchProfile(id),
+      Promise.resolve(loadedAlready || fetchProfile(id)).then(function (source) {
+        return only ? source : fillColors(source);
+      }),
       !only || only === "activity" ? readHistory(id) : null
     ]).then(function (results) {
       var source = results[0], history = results[1];
@@ -741,6 +953,7 @@
       if (!only) {
         clearAll();
         storage.hideReal = "1";
+        storage.colorSource = source.colorSource;
       }
       if (look.banner) storage.banner = look.banner;
       if (look.colors && look.colors.indexOf(null) < 0) storage.colors = look.colors.map(hex).join(" ");
@@ -766,6 +979,8 @@
   }
 
   function clearAll() {
+    dropCopiedId();
+    storage.colorSource = "";
     storage.fakeName = storage.fakeUsername = storage.fakeDate = "";
     storage.look = storage.extra = storage.badges = storage.connections = storage.banner = storage.colors = "";
     storage.hideReal = "0";
@@ -1316,6 +1531,7 @@
         refresh();
       }));
     });
+    if (idIsCopied()) chips.push(chip("fakeId", "Kopier-ID: " + storage.fakeId, null, dropCopiedId));
     if (look.avatar) chips.push(chip("avatar", "Profilbild", look.avatar, dropLook("avatar")));
     if (look.bio) chips.push(chip("bio", "Bio", null, dropLook("bio")));
     if (look.pronouns) chips.push(chip("pronouns", "Pronomen: " + look.pronouns, null, dropLook("pronouns")));
@@ -1367,7 +1583,7 @@
 
       card([
         title("Profil kopieren"),
-        text("Profil der Person öffnen, auch Board und Wunschliste kurz antippen. Dann User-ID kopieren und hier einfügen. Alles kopieren ersetzt deinen bisherigen Look."),
+        text("Profil der Person öffnen, auch Board und Wunschliste kurz antippen. Dann User-ID kopieren und hier einfügen. Alles kopieren ersetzt deinen bisherigen Look und auch deine Wunsch-ID."),
         field(person, "User-ID der Person", setPerson),
         button("Alles kopieren", copy(), true, true),
         row([button("Nur Banner", copy("banner")), button("Nur Abzeichen", copy("badges")), button("Nur Aktivität", copy("activity"))]),
@@ -1471,7 +1687,7 @@
         return [text(Object.keys(status).map(function (key) {
           return (status[key] ? "OK: " : "FEHLT: ") + key;
         }).join("\n") + (chatFields ? "\nChat-Felder: " + chatFields : "") +
-          "\nFarben: " + colorInfo() + "\nServer-Tag: " + tagInfo() + "\nBanner: " + hits(bannerHits) + "\nProfilbild: " + hits(avatarHits) +
+          "\nFarben: " + colorInfo() + (storage.colorSource ? "\nVerlauf der Person: " + storage.colorSource : "") + "\nServer-Tag: " + tagInfo() + "\nBanner: " + hits(bannerHits) + "\nProfilbild: " + hits(avatarHits) +
           "\nGewählt: " + (Object.keys(look).join(", ") || "nichts") + "\nVersion: " + VERSION)];
       })
     );
@@ -1480,7 +1696,7 @@
   return {
     onLoad: function () {
       if (typeof storage.fakeId !== "string") storage.fakeId = DEFAULT_ID;
-      ["realId", "fakeName", "fakeUsername", "fakeDate", "look", "colors", "banner", "connections", "badges", "extra", "hideReal"].forEach(function (key) {
+      ["realId", "fakeName", "fakeUsername", "fakeDate", "look", "colors", "banner", "connections", "badges", "extra", "hideReal", "copiedId", "wishId", "colorSource"].forEach(function (key) {
         if (typeof storage[key] !== "string") storage[key] = "";
       });
       // Frueher gab es den Schalter getrennt fuer Abzeichen und Verbindungen.
