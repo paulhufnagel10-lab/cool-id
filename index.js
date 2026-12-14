@@ -98,9 +98,7 @@
   // Aufbau eines Looks: deco, plate, effect (Objekte), colors [a, b], banner (URL).
   var CDN = "https://cdn.discordapp.com/";
   var looks = {};
-  var shared = {};
   var changed = [];
-  var loaded = false;
 
   function parse(json) {
     try { return JSON.parse(json) || {}; } catch (e) { return {}; }
@@ -110,7 +108,7 @@
     return parse(storage.look);
   }
 
-  /** Die gemeinsame Liste kommt aus dem Netz, deshalb nur bekannte Formen zulassen. */
+  /** Laesst nur bekannte Formen zu, damit kaputte Daten Discord nicht stoeren. */
   function cleanLook(raw) {
     var look = {};
     if (!raw || typeof raw !== "object") return look;
@@ -142,14 +140,14 @@
   function dressUser(user) {
     var look = user && looks[user.id];
     if (!look) return;
-    if (look.deco) {
-      set(user, "avatarDecorationData", look.deco);
-      if (Object.prototype.hasOwnProperty.call(user, "avatarDecoration")) {
-        set(user, "avatarDecoration", look.deco);
-      }
+    if (look.deco || look.hide) {
+      var deco = look.deco || null;
+      set(user, "avatarDecorationData", deco);
+      if (Object.prototype.hasOwnProperty.call(user, "avatarDecoration")) set(user, "avatarDecoration", deco);
     }
-    if (look.plate && (!look.collectibles || user.collectibles !== look.collectibles)) {
-      look.collectibles = Object.assign({}, user.collectibles, { nameplate: look.plate });
+    if (look.hide && !look.banner && user.banner) set(user, "banner", null);
+    if ((look.plate || look.hide) && (!look.collectibles || user.collectibles !== look.collectibles)) {
+      look.collectibles = Object.assign({}, user.collectibles, { nameplate: look.plate || null });
       set(user, "collectibles", look.collectibles);
     }
   }
@@ -186,6 +184,7 @@
       if (/decoration.*ur[il]$/i.test(key) && (value == null || typeof value === "string")) {
         direct = true;
         if (look && look.deco) message[key] = decoUrl(look.deco, value);
+        else if (look && look.hide && value) message[key] = null;
       } else if (typeof value === "string" && look && look.deco && value.length < 400 && DECO_PATH.test(value)) {
         direct = true;
         message[key] = decoUrl(look.deco, value);
@@ -248,7 +247,7 @@
       set: old.set,
       get: function () {
         var look = looks[this.id];
-        return (look && pick(look)) || old.get.call(this);
+        return (look && pick(look)) || (look && look.hide ? null : old.get.call(this));
       }
     });
     return function () { Object.defineProperty(proto, key, old); };
@@ -261,16 +260,24 @@
       set(profile, "accentColor", look.colors[0]);
       // Nur im Profil: Ohne diesen Wert zeichnet Discord keine Profilfarben.
       set(profile, "premiumType", 2);
+    } else if (look.hide) {
+      set(profile, "themeColors", undefined);
+      set(profile, "accentColor", null);
     }
     if (look.banner) {
       // Ohne eigenen Banner fragt Discord sonst gar nicht erst nach dem Link.
       if (!profile.banner) set(profile, "banner", "0");
       set(profile, "premiumType", 2);
     }
-    if (look.connections) dressConnections(profile, look.connections);
+    else if (look.hide) set(profile, "banner", null);
+    if (look.connections) dressList(profile, "connectedAccounts", look.connections, look.hide);
+    if (look.badges) dressList(profile, "badges", look.badges, look.hide);
     if (look.effect) {
       set(profile, "profileEffect", look.effect);
       set(profile, "profileEffectId", look.effect.id || look.effect.skuId);
+    } else if (look.hide) {
+      set(profile, "profileEffect", null);
+      set(profile, "profileEffectId", undefined);
     }
   }
 
@@ -294,7 +301,9 @@
 
   function swapBannerUrl(args, url) {
     var look = args[0] && looks[args[0].id || args[0].userId];
-    if (!look || !look.banner) return url;
+    if (!look || (!look.banner && !look.hide)) return url;
+    // Nicht undefined, sonst behaelt der Patcher den echten Link.
+    if (!look.banner) return null;
     bannerHits.Link++;
     return look.banner;
   }
@@ -322,14 +331,11 @@
     undress();
     looks = {};
     copies = new WeakMap();
-    Object.keys(shared).forEach(function (id) {
-      if (/^\d{17,20}$/.test(id)) looks[id] = cleanLook(shared[id]);
-    });
     if (ownId) {
       var own = cleanLook(ownLook());
       if (Object.keys(own).length) looks[ownId] = own;
-      var connections = buildConnections();
-      if (connections) looks[ownId] = Object.assign({}, looks[ownId], { connections: connections });
+      var mine = privateLook();
+      if (Object.keys(mine).length) looks[ownId] = Object.assign({}, looks[ownId], mine);
     }
     try {
       var store = userStore();
@@ -337,20 +343,6 @@
       store.emitChange();
     } catch (e) {}
     try { metro.findByStoreName("UserProfileStore").emitChange(); } catch (e) {}
-  }
-
-  function loadShared() {
-    if (!vendetta.plugin.id) return;
-    fetch(vendetta.plugin.id + "cosmetics.json?t=" + Date.now(), { cache: "no-store" })
-      .then(function (response) { return response.ok ? response.json() : {}; })
-      .then(function (list) {
-        if (!loaded) return;
-        shared = list && typeof list === "object" ? list : {};
-        // Beim naechsten Start sofort da, noch bevor das Netz antwortet.
-        storage.shared = JSON.stringify(shared);
-        refreshLooks();
-      })
-      .catch(function () {});
   }
 
   /** Discord schreibt in der API sku_id, im Programm aber skuId. */
@@ -420,62 +412,72 @@
     refreshLooks();
   }
 
-  function bannerOf(id, user, profile) {
-    var hash = (profile && profile.banner) || (user && user.banner);
-    if (looks[id] && looks[id].banner) return looks[id].banner;
-    return bannerLink(id, hash);
-  }
-
   function bannerLink(id, hash) {
-    if (typeof hash !== "string" || !/^\w+$/.test(hash)) return null;
+    if (typeof hash !== "string" || !/^\w{2,}$/.test(hash)) return null;
     return CDN + "banners/" + id + "/" + hash + (hash.indexOf("a_") === 0 ? ".gif" : ".png") + "?size=600";
   }
 
-  /** Uebernimmt Cosmetics, die Discord von einer anderen Person schon geladen hat. */
-  function copyFrom(id, onlyBanner) {
+  /** Was Discord von der Person schon geladen hat, oder null. */
+  function loadedProfile(id) {
     var user = userStore().getUser(id);
     var profile = metro.findByStoreName("UserProfileStore").getUserProfile(id);
-    if (!user) return false;
-    var banner = bannerOf(id, user, profile);
-    if (onlyBanner) {
-      if (!banner) return false;
-      storage.banner = banner;
-      saveLook({ banner: banner });
-      return true;
-    }
-    var plate = user.collectibles && user.collectibles.nameplate;
-    var effect = profile && profile.profileEffect;
-    var look = cleanLook({
-      deco: user.avatarDecorationData, plate: plate, effect: effect,
-      colors: profile && profile.themeColors, banner: banner
-    });
-    if (!Object.keys(look).length) return false;
-    if (look.banner) storage.banner = look.banner;
-    if (look.colors) {
-      storage.colors = look.colors.map(function (color) {
-        return "#" + ("00000" + color.toString(16)).slice(-6).toUpperCase();
-      }).join(" ");
-    }
-    saveLook(look);
-    return true;
+    if (!user || !profile || !Array.isArray(profile.badges)) return null;
+    return {
+      deco: user.avatarDecorationData,
+      plate: user.collectibles && user.collectibles.nameplate,
+      effect: profile.profileEffect,
+      colors: profile.themeColors,
+      banner: (looks[id] && looks[id].banner) || bannerLink(id, profile.banner || user.banner),
+      badges: profile.badges,
+      connections: profile.connectedAccounts
+    };
   }
 
-  /** Holt den Banner von Discord, falls das Profil noch nicht geladen war. */
-  function fetchBanner(id) {
-    if (!/^\d{17,20}$/.test(id)) return Promise.resolve(false);
-    return metro.findByProps("getAPIBaseURL", "get").get({ url: "/users/" + id }).then(function (response) {
-      var banner = bannerLink(id, response.body && response.body.banner);
-      if (!banner) return false;
-      storage.banner = banner;
-      saveLook({ banner: banner });
-      return true;
+  /** Dieselbe Anfrage, die Discord beim Oeffnen eines Profils stellt. */
+  function fetchProfile(id) {
+    function camel(item) {
+      return item && Object.assign({}, item, { skuId: item.sku_id || item.skuId || item.id });
+    }
+    return metro.findByProps("getAPIBaseURL", "get").get({ url: "/users/" + id + "/profile" }).then(function (response) {
+      var body = response.body || {}, user = body.user || {}, profile = body.user_profile || {};
+      return {
+        deco: camel(user.avatar_decoration_data),
+        plate: camel(user.collectibles && user.collectibles.nameplate),
+        effect: camel(profile.profile_effect),
+        colors: profile.theme_colors,
+        banner: bannerLink(id, profile.banner || user.banner),
+        badges: body.badges,
+        connections: body.connected_accounts
+      };
     });
   }
 
-  function sharedJson() {
-    var list = Object.assign({}, shared);
-    list[ownId] = cleanLook(ownLook());
-    return JSON.stringify(list, null, 2);
+  /** only: "banner", "badges" oder leer fuer alles. Liefert die Anzahl der Teile. */
+  function copyProfile(id, only) {
+    if (!/^\d{17,20}$/.test(id)) return Promise.resolve(0);
+    var loadedAlready = loadedProfile(id);
+    return (loadedAlready ? Promise.resolve(loadedAlready) : fetchProfile(id)).then(function (source) {
+      var look = cleanLook(only ? { banner: only === "banner" ? source.banner : null } : source);
+      var badges = only && only !== "badges" ? [] : cleanBadges(source.badges);
+      var connections = only ? [] : cleanConnections(source.connections);
+      if (look.banner) storage.banner = look.banner;
+      if (look.colors) storage.colors = look.colors.map(hex).join(" ");
+      if (badges.length) storage.badges = JSON.stringify({ list: cleanBadges(ownBadges().concat(badges)) });
+      if (connections.length) {
+        storage.connections = JSON.stringify({ list: cleanConnections(ownConnections().concat(connections)) });
+      }
+      saveLook(look);
+      return Object.keys(look).length + badges.length + connections.length;
+    });
+  }
+
+  function hex(color) {
+    return "#" + ("00000" + color.toString(16)).slice(-6).toUpperCase();
+  }
+
+  function clearAll() {
+    storage.look = storage.badges = storage.connections = storage.banner = storage.colors = "";
+    refreshLooks();
   }
 
   function parseColors(text) {
@@ -484,119 +486,8 @@
     return [parseInt(found[0], 16), parseInt(found[1] || found[0], 16)];
   }
 
-  function Cosmetics(props) {
-    vendetta.storage.useProxy(storage);
-    var h = React.createElement;
-    var text = props.text, style = props.style;
-    var catalogState = React.useState(null), catalog = catalogState[0], setCatalog = catalogState[1];
-    var kindState = React.useState("deco"), kind = kindState[0], setKind = kindState[1];
-    var searchState = React.useState(""), search = searchState[0], setSearch = searchState[1];
-    var countState = React.useState(30), count = countState[0], setCount = countState[1];
-    var noteState = React.useState(""), note = noteState[0], setNote = noteState[1];
-    var personState = React.useState(""), person = personState[0], setPerson = personState[1];
-    var look = ownLook();
-    var KINDS = { deco: "Avatar-Rahmen", plate: "Nameplate", effect: "Profileffekt" };
-
-    function button(label, action, on) {
-      return h(RN.TouchableOpacity, {
-        key: label, onPress: action,
-        style: { backgroundColor: on ? "#5865f2" : "#4e5058", borderRadius: 8, padding: 12, marginTop: 8, marginRight: 8 }
-      }, h(RN.Text, { style: { color: "#ffffff", fontSize: 15 } }, label));
-    }
-    function field(value, placeholder, change) {
-      return h(RN.TextInput, {
-        value: value, placeholder: placeholder, placeholderTextColor: "#80848e",
-        autoCorrect: false, autoCapitalize: "none", onChangeText: change, style: style
-      });
-    }
-    function row(children) {
-      return h(RN.View, { style: { flexDirection: "row", flexWrap: "wrap" } }, children);
-    }
-
-    var matches = (catalog || []).filter(function (item) {
-      return item.kind === kind && item.name.toLowerCase().indexOf(search.trim().toLowerCase()) >= 0;
-    });
-    var selected = look[kind] && look[kind].skuId;
-
-    return h(RN.View, null,
-      text("COSMETICS", "#ffffff"),
-      row(Object.keys(KINDS).map(function (key) {
-        return button(KINDS[key] + (look[key] ? " ✓" : ""), function () { setKind(key); setCount(30); }, key === kind);
-      })),
-      row([
-        catalog ? null : button("Shop-Auswahl laden", function () {
-          setNote("Lade ...");
-          Promise.resolve().then(loadCatalog).then(function (items) {
-            setCatalog(items);
-            setNote("");
-          }).catch(function () { setNote("Shop konnte nicht geladen werden."); });
-        }),
-        look[kind] ? button(KINDS[kind] + " entfernen", function () {
-          var change = {};
-          change[kind] = null;
-          saveLook(change);
-        }) : null
-      ]),
-      catalog ? field(search, "Suchen ...", function (value) { setSearch(value); setCount(30); }) : null,
-      row(matches.slice(0, count).map(function (item) {
-        return h(RN.TouchableOpacity, {
-          key: item.value.skuId,
-          onPress: function () {
-            var change = {};
-            change[kind] = item.value;
-            saveLook(change);
-          },
-          style: {
-            width: kind === "plate" ? "47%" : "30%", margin: "1.5%", padding: 6, borderRadius: 8,
-            borderWidth: 2, borderColor: item.value.skuId === selected ? "#5865f2" : "#4e5058"
-          }
-        },
-          h(RN.Image, { source: { uri: item.image }, resizeMode: "contain", style: { height: kind === "plate" ? 40 : 80 } }),
-          h(RN.Text, { numberOfLines: 1, style: { color: "#949ba4", fontSize: 12 } }, item.name));
-      })),
-      matches.length > count ? button("Mehr anzeigen", function () { setCount(count + 30); }) : null,
-      text("Zwei Profilfarben (leer = nicht ändern)"),
-      field(storage.colors, "#5865F2 #EB459E", function (value) {
-        storage.colors = value;
-        saveLook({ colors: parseColors(value) });
-      }),
-      text("Banner-Link (https, leer = nicht ändern)"),
-      field(storage.banner, "https://...", function (value) {
-        storage.banner = value;
-        saveLook({ banner: value.trim() || null });
-      }),
-      text("Cosmetics und Banner einer anderen Person übernehmen: erst ihr Profil öffnen, dann ihre User-ID eintragen"),
-      field(person, "User-ID", setPerson),
-      row([["Alles übernehmen", false], ["Nur Banner übernehmen", true]].map(function (entry) {
-        return button(entry[0], function () {
-          var id = person.trim();
-          var ok = false;
-          var before = storage.banner;
-          try { ok = copyFrom(id, entry[1]); } catch (e) {}
-          function done(banner) {
-            if (banner) setNote("Übernommen, mit Banner.");
-            else if (ok) setNote("Übernommen. Die Person hat keinen Banner.");
-            else setNote(entry[1] ? "Die Person hat keinen Banner." : "Nichts gefunden. Öffne zuerst das Profil der Person.");
-          }
-          if (ok && (entry[1] || storage.banner !== before)) return done(true);
-          setNote("Suche Banner ...");
-          Promise.resolve().then(function () { return fetchBanner(id); }).then(done).catch(function () {
-            setNote((ok ? "Übernommen, aber der" : "Der") + " Banner konnte nicht geladen werden.");
-          });
-        });
-      })),
-      text("Damit andere mit diesem Plugin deinen Look sehen: kopieren und in cosmetics.json auf GitHub einfügen"),
-      button("Für andere kopieren", function () {
-        if (!ownId) return setNote("Trage zuerst deine echte User-ID ein.");
-        metro.common.clipboard.setString(sharedJson());
-        setNote("Kopiert.");
-      }),
-      note ? text(note, "#ffffff") : null
-    );
-  }
-
   // ---- Verbindungen ----------------------------------------------------
-  // Nur fuer das eigene Profil und nur auf diesem Geraet, nie in cosmetics.json.
+  // Nur fuer das eigene Profil und nur auf diesem Geraet.
   var PLATFORMS = {
     youtube: "YouTube", twitch: "Twitch", tiktok: "TikTok", instagram: "Instagram",
     twitter: "X / Twitter", spotify: "Spotify", steam: "Steam", github: "GitHub",
@@ -610,40 +501,37 @@
   // Merkt sich selbst gebaute Listen, damit nichts doppelt angehaengt wird.
   var madeLists = new WeakMap();
 
-  function ownConnections() {
-    var saved = parse(storage.connections);
-    return {
-      hide: saved.hide === true,
-      list: (Array.isArray(saved.list) ? saved.list : []).filter(function (entry) {
-        return entry && PLATFORMS[entry.type] && typeof entry.name === "string" && entry.name;
-      })
-    };
+  function cleanConnections(raw) {
+    var seen = {};
+    return (Array.isArray(raw) ? raw : []).filter(function (entry) {
+      var ok = entry && PLATFORMS[entry.type] && typeof entry.name === "string" && entry.name;
+      var key = ok && entry.type + "/" + entry.name;
+      if (!ok || seen[key]) return false;
+      return (seen[key] = true);
+    }).map(function (entry) {
+      return { type: entry.type, name: entry.name, verified: entry.verified !== false };
+    });
   }
 
-  function saveConnections(change) {
-    storage.connections = JSON.stringify(Object.assign(ownConnections(), change));
+  function ownConnections() {
+    return cleanConnections(parse(storage.connections).list);
+  }
+
+  function saveConnections(list) {
+    storage.connections = JSON.stringify({ list: list });
     refreshLooks();
   }
 
-  /** Fertig fuer Discord, oder null, wenn nichts geaendert werden soll. */
-  function buildConnections() {
-    var own = ownConnections();
-    if (!own.hide && !own.list.length) return null;
-    return {
-      hide: own.hide,
-      list: own.list.map(function (entry, index) {
-        return { type: entry.type, id: FAKE_ID + index, name: entry.name, verified: entry.verified !== false };
-      })
-    };
-  }
-
-  function dressConnections(profile, wantedList) {
-    var current = profile.connectedAccounts;
-    // Server-Profile haben keine eigenen Verbindungen.
+  /** Haengt eigene Verbindungen oder Abzeichen an die echten an. */
+  function dressList(profile, key, wantedList, hide) {
+    var current = profile[key];
+    // Server-Profile haben keine eigenen Listen.
     if (!Array.isArray(current) || madeLists.get(current) === wantedList) return;
-    var list = (wantedList.hide ? [] : current).concat(wantedList.list);
+    var ids = {};
+    if (!hide) current.forEach(function (entry) { ids[entry.id] = true; });
+    var list = (hide ? [] : current).concat(wantedList.filter(function (entry) { return !ids[entry.id]; }));
     madeLists.set(list, wantedList);
-    set(profile, "connectedAccounts", list);
+    set(profile, key, list);
   }
 
   /** Ohne Link zeichnet Discord die Verbindung, oeffnet beim Antippen aber nichts. */
@@ -664,53 +552,42 @@
     return function () { undo.forEach(function (unpatch) { unpatch(); }); };
   }
 
-  function Connections(props) {
-    vendetta.storage.useProxy(storage);
-    var h = React.createElement;
-    var typeState = React.useState("youtube"), type = typeState[0], setType = typeState[1];
-    var nameState = React.useState(""), name = nameState[0], setName = nameState[1];
-    var verifiedState = React.useState(true), verified = verifiedState[0], setVerified = verifiedState[1];
-    var own = ownConnections();
+  // ---- Abzeichen -------------------------------------------------------
+  // Wie die Verbindungen nur fuer das eigene Profil.
+  function cleanBadges(raw) {
+    var seen = {};
+    return (Array.isArray(raw) ? raw : []).filter(function (badge) {
+      var ok = badge && typeof badge.id === "string" && /^\w+$/.test(badge.icon || "") && !seen[badge.id];
+      if (ok) seen[badge.id] = true;
+      return ok;
+    }).map(function (badge) {
+      var clean = { id: badge.id, description: String(badge.description || ""), icon: badge.icon };
+      if (/^https:\/\/(\w+\.)?discord\.com\//.test(badge.link || "")) clean.link = badge.link;
+      return clean;
+    });
+  }
 
-    function button(label, action, on) {
-      return h(RN.TouchableOpacity, {
-        key: label, onPress: action,
-        style: { backgroundColor: on ? "#5865f2" : "#4e5058", borderRadius: 8, padding: 10, marginTop: 8, marginRight: 8 }
-      }, h(RN.Text, { style: { color: "#ffffff", fontSize: 14 } }, label));
-    }
-    function row(children) {
-      return h(RN.View, { style: { flexDirection: "row", flexWrap: "wrap" } }, children);
-    }
+  function ownBadges() {
+    return cleanBadges(parse(storage.badges).list);
+  }
 
-    return h(RN.View, null,
-      props.text("VERBINDUNGEN", "#ffffff"),
-      props.text("Nur Deko: erscheinen in deinem Profil, lassen sich aber nicht anklicken. Nur du siehst sie."),
-      row(Object.keys(PLATFORMS).map(function (key) {
-        return button(PLATFORMS[key], function () { setType(key); }, key === type);
-      })),
-      h(RN.TextInput, {
-        value: name, placeholder: "Name bei " + PLATFORMS[type], placeholderTextColor: "#80848e",
-        autoCorrect: false, autoCapitalize: "none", onChangeText: setName, style: props.style
-      }),
-      row([
-        button(verified ? "Mit Haken ✓" : "Ohne Haken", function () { setVerified(!verified); }, verified),
-        button("Hinzufügen", function () {
-          if (!name.trim()) return;
-          saveConnections({ list: own.list.concat([{ type: type, name: name.trim(), verified: verified }]) });
-          setName("");
-        })
-      ]),
-      own.list.length ? props.text("Antippen zum Entfernen:") : null,
-      row(own.list.map(function (entry, index) {
-        return h(RN.View, { key: String(index) },
-          button("✕ " + PLATFORMS[entry.type] + ": " + entry.name, function () {
-            saveConnections({ list: own.list.filter(function (other, i) { return i !== index; }) });
-          }));
-      })),
-      button(own.hide ? "Echte Verbindungen: ausgeblendet" : "Echte Verbindungen: sichtbar", function () {
-        saveConnections({ hide: !own.hide });
-      }, own.hide)
-    );
+  function saveBadges(list) {
+    storage.badges = JSON.stringify({ list: list });
+    refreshLooks();
+  }
+
+  /** Abzeichen, Verbindungen und der Schalter zum Ausblenden. */
+  function privateLook() {
+    var look = {}, badges = ownBadges(), connections = ownConnections();
+    var hide = storage.hideReal === "1";
+    if (hide) look.hide = true;
+    if (hide || badges.length) look.badges = badges;
+    if (hide || connections.length) {
+      look.connections = connections.map(function (entry, index) {
+        return Object.assign({ id: FAKE_ID + index }, entry);
+      });
+    }
+    return look;
   }
 
   /** Einzeln abgesichert: Aendert Discord eine Stelle, laeuft der Rest weiter. */
@@ -805,75 +682,251 @@
     });
   }
 
+  // ---- Einstellungen ---------------------------------------------------
+  var KINDS = { deco: "Rahmen", plate: "Nameplate", effect: "Profileffekt" };
+  var INPUT = {
+    color: "#ffffff", backgroundColor: "#1e1f22", borderRadius: 8, padding: 12, fontSize: 16, marginTop: 8
+  };
+
   function Settings() {
     vendetta.storage.useProxy(storage);
     var h = React.createElement;
+    var openState = React.useState(""), open = openState[0], setOpen = openState[1];
+    var personState = React.useState(""), person = personState[0], setPerson = personState[1];
+    var noteState = React.useState(""), note = noteState[0], setNote = noteState[1];
+    var catalogState = React.useState(null), catalog = catalogState[0], setCatalog = catalogState[1];
+    var kindState = React.useState("deco"), kind = kindState[0], setKind = kindState[1];
+    var searchState = React.useState(""), search = searchState[0], setSearch = searchState[1];
+    var countState = React.useState(30), count = countState[0], setCount = countState[1];
+    var typeState = React.useState("youtube"), type = typeState[0], setType = typeState[1];
+    var nameState = React.useState(""), name = nameState[0], setName = nameState[1];
+    var verifiedState = React.useState(true), verified = verifiedState[0], setVerified = verifiedState[1];
+
+    var look = cleanLook(ownLook()), badges = ownBadges(), connections = ownConnections();
+    var hide = storage.hideReal === "1";
 
     function text(content, color) {
-      return h(RN.Text, { style: { color: color || "#949ba4", marginTop: 16, marginBottom: 8 } }, content);
+      return h(RN.Text, { style: { color: color || "#949ba4", fontSize: 14, marginTop: 10 } }, content);
     }
-    function input(key, placeholder) {
+    function title(content) {
+      return h(RN.Text, { style: { color: "#ffffff", fontSize: 18, fontWeight: "bold" } }, content);
+    }
+    function field(value, placeholder, change) {
       return h(RN.TextInput, {
-        value: storage[key],
-        placeholder: placeholder,
-        placeholderTextColor: "#80848e",
-        autoCorrect: false,
-        autoCapitalize: "none",
-        onChangeText: function (value) {
-          storage[key] = value;
-          refresh();
-        },
-        style: { color: "#ffffff", backgroundColor: "#1e1f22", borderRadius: 8, padding: 12, fontSize: 16 }
+        value: value, placeholder: placeholder, placeholderTextColor: "#80848e",
+        autoCorrect: false, autoCapitalize: "none", onChangeText: change, style: INPUT
       });
     }
+    function setting(key, placeholder) {
+      return field(storage[key], placeholder, function (value) { storage[key] = value; refresh(); });
+    }
+    function button(label, action, on, big) {
+      return h(RN.TouchableOpacity, {
+        key: label, onPress: action,
+        style: {
+          backgroundColor: on ? "#5865f2" : "#4e5058", borderRadius: 8, marginTop: 8,
+          padding: big ? 14 : 10, marginRight: big ? 0 : 8, alignItems: "center"
+        }
+      }, h(RN.Text, { style: { color: "#ffffff", fontSize: big ? 17 : 14, fontWeight: big ? "bold" : "normal" } }, label));
+    }
+    function row(children) {
+      return h(RN.View, { style: { flexDirection: "row", flexWrap: "wrap" } }, children);
+    }
+    function card(children) {
+      return h.apply(null, [RN.View, {
+        style: { backgroundColor: "#2b2d31", borderRadius: 12, padding: 14, marginBottom: 12 }
+      }].concat(children));
+    }
+    /** Eingeklappter Bereich. Der Inhalt wird erst beim Oeffnen gebaut. */
+    function section(key, label, build) {
+      return card([
+        h(RN.TouchableOpacity, { onPress: function () { setOpen(open === key ? "" : key); } },
+          title((open === key ? "▾  " : "▸  ") + label))
+      ].concat(open === key ? build() : []));
+    }
+    function chip(key, label, image, remove) {
+      return h(RN.TouchableOpacity, {
+        key: key, onPress: remove,
+        style: {
+          flexDirection: "row", alignItems: "center", backgroundColor: "#4e5058",
+          borderRadius: 8, padding: 8, marginTop: 8, marginRight: 8
+        }
+      },
+        image ? h(RN.Image, {
+          source: { uri: image }, resizeMode: "contain", style: { width: 26, height: 26, marginRight: 6 }
+        }) : null,
+        h(RN.Text, { style: { color: "#ffffff", fontSize: 14 } }, label + "  ✕"));
+    }
+    function dropLook(key) {
+      return function () {
+        var change = {};
+        change[key] = null;
+        if (key === "banner" || key === "colors") storage[key] = "";
+        saveLook(change);
+      };
+    }
+    function copy(only) {
+      return function () {
+        setNote("Kopiere ...");
+        Promise.resolve().then(function () { return copyProfile(person.trim(), only); }).then(function (found) {
+          setNote(found ? found + (found === 1 ? " Teil" : " Teile") + " kopiert. Was du nicht willst, tippst du unten an."
+            : "Nichts gefunden. Stimmt die User-ID?");
+        }).catch(function () { setNote("Profil konnte nicht geladen werden. Öffne es zuerst in Discord."); });
+      };
+    }
+
+    var chips = [];
+    if (look.deco) chips.push(chip("deco", "Rahmen", CDN + "avatar-decoration-presets/" + look.deco.asset + ".png?size=96&passthrough=false", dropLook("deco")));
+    if (look.plate) chips.push(chip("plate", "Nameplate", CDN + "assets/collectibles/" + look.plate.asset + "static.png", dropLook("plate")));
+    if (look.effect) chips.push(chip("effect", "Profileffekt", look.effect.thumbnailPreviewSrc, dropLook("effect")));
+    if (look.colors) chips.push(chip("colors", "Farben", null, dropLook("colors")));
+    if (look.banner) chips.push(chip("banner", "Banner", look.banner, dropLook("banner")));
+    badges.forEach(function (badge) {
+      chips.push(chip("b" + badge.id, badge.description || badge.id, CDN + "badge-icons/" + badge.icon + ".png", function () {
+        saveBadges(badges.filter(function (other) { return other !== badge; }));
+      }));
+    });
+    connections.forEach(function (entry) {
+      chips.push(chip("c" + entry.type + entry.name, PLATFORMS[entry.type] + ": " + entry.name, null, function () {
+        saveConnections(connections.filter(function (other) { return other !== entry; }));
+      }));
+    });
+
     var idWrong = !/^\d{17,20}$/.test((storage.realId || "").trim());
     var dateWrong = storage.fakeDate && parseDate(storage.fakeDate) === null;
+    var missing = Object.keys(status).filter(function (key) { return !status[key]; });
 
     return h(
       RN.ScrollView,
-      { contentContainerStyle: { padding: 16 } },
-      text("Deine echte User-ID (Pflicht)"),
-      input("realId", "17 bis 20 Ziffern"),
-      idWrong ? text("Ohne gültige echte User-ID ändert das Plugin nichts.", "#f23f43") : null,
-      text("Wunsch-ID beim Kopieren"),
-      input("fakeId", DEFAULT_ID),
-      text("Anzeigename (leer = nicht ändern)"),
-      input("fakeName", "Cooler Name"),
-      text("Username (leer = nicht ändern)"),
-      input("fakeUsername", "cooler_name"),
-      text("Join-Datum (leer = nicht ändern)"),
-      input("fakeDate", "Nov 1, 2008"),
-      dateWrong ? text("Datum nicht erkannt. Beispiel: Nov 1, 2008", "#f23f43") : null,
-      h(Cosmetics, {
-        text: text,
-        style: { color: "#ffffff", backgroundColor: "#1e1f22", borderRadius: 8, padding: 12, fontSize: 16, marginTop: 8 }
+      { contentContainerStyle: { padding: 12, paddingBottom: 60 }, keyboardShouldPersistTaps: "handled" },
+      idWrong ? card([
+        title("Zuerst: deine echte User-ID"),
+        setting("realId", "17 bis 20 Ziffern"),
+        text("Ohne sie ändert das Plugin nichts.", "#f23f43")
+      ]) : null,
+
+      card([
+        title("Profil kopieren"),
+        text("Profil der Person öffnen, User-ID kopieren und hier einfügen."),
+        field(person, "User-ID der Person", setPerson),
+        button("Alles kopieren", copy(), true, true),
+        row([button("Nur Banner", copy("banner")), button("Nur Abzeichen", copy("badges"))]),
+        note ? text(note, "#ffffff") : null
+      ]),
+
+      card([
+        title("Mein Look"),
+        text(chips.length ? "Antippen zum Entfernen:" : "Noch leer. Kopiere oben ein Profil oder wähle unten etwas aus."),
+        row(chips),
+        button("Echtes ausblenden: " + (hide ? "AN" : "AUS"), function () {
+          storage.hideReal = hide ? "0" : "1";
+          refreshLooks();
+        }, hide, true),
+        chips.length ? button("Alles entfernen", clearAll) : null
+      ]),
+
+      section("me", "Name, Datum und ID", function () {
+        return [
+          text("Anzeigename (leer = nicht ändern)"), setting("fakeName", "Cooler Name"),
+          text("Username (leer = nicht ändern)"), setting("fakeUsername", "cooler_name"),
+          text("Join-Datum (leer = nicht ändern)"), setting("fakeDate", "Nov 1, 2008"),
+          dateWrong ? text("Datum nicht erkannt. Beispiel: Nov 1, 2008", "#f23f43") : null,
+          text("Wunsch-ID beim Kopieren"), setting("fakeId", DEFAULT_ID),
+          idWrong ? null : text("Deine echte User-ID"),
+          idWrong ? null : setting("realId", "17 bis 20 Ziffern")
+        ];
       }),
-      h(Connections, {
-        text: text,
-        style: { color: "#ffffff", backgroundColor: "#1e1f22", borderRadius: 8, padding: 12, fontSize: 16, marginTop: 8 }
+
+      section("shop", "Aus dem Shop wählen", function () {
+        var matches = (catalog || []).filter(function (item) {
+          return item.kind === kind && item.name.toLowerCase().indexOf(search.trim().toLowerCase()) >= 0;
+        });
+        var selected = look[kind] && look[kind].skuId;
+        return [
+          row(Object.keys(KINDS).map(function (key) {
+            return button(KINDS[key], function () { setKind(key); setCount(30); }, key === kind);
+          })),
+          catalog ? field(search, "Suchen ...", function (value) { setSearch(value); setCount(30); })
+            : button("Auswahl laden", function () {
+              Promise.resolve().then(loadCatalog).then(setCatalog).catch(function () {
+                setNote("Shop konnte nicht geladen werden.");
+              });
+            }, true, true),
+          row(matches.slice(0, count).map(function (item) {
+            return h(RN.TouchableOpacity, {
+              key: item.value.skuId,
+              onPress: function () {
+                var change = {};
+                change[kind] = item.value;
+                saveLook(change);
+              },
+              style: {
+                width: kind === "plate" ? "47%" : "30%", margin: "1.5%", padding: 6, borderRadius: 8,
+                borderWidth: 2, borderColor: item.value.skuId === selected ? "#5865f2" : "#4e5058"
+              }
+            },
+              h(RN.Image, { source: { uri: item.image }, resizeMode: "contain", style: { height: kind === "plate" ? 40 : 80 } }),
+              h(RN.Text, { numberOfLines: 1, style: { color: "#949ba4", fontSize: 12 } }, item.name));
+          })),
+          matches.length > count ? button("Mehr anzeigen", function () { setCount(count + 30); }) : null
+        ];
       }),
-      text(Object.keys(status).map(function (name) {
-        return (status[name] ? "OK: " : "FEHLT: ") + name;
-      }).join("\n") + (chatFields ? "\nChat-Felder: " + chatFields : "") +
-        "\nBanner: " + (looks[ownId] && looks[ownId].banner ? "gesetzt" : "nicht gesetzt") +
-        ", Link " + bannerHits.Link + "x, Bild " + bannerHits.Bild + "x")
+
+      section("paint", "Farben und Banner-Link", function () {
+        return [
+          text("Zwei Profilfarben"),
+          field(storage.colors, "#5865F2 #EB459E", function (value) {
+            storage.colors = value;
+            saveLook({ colors: parseColors(value) });
+          }),
+          text("Banner-Link (https)"),
+          field(storage.banner, "https://...", function (value) {
+            storage.banner = value;
+            saveLook({ banner: value.trim() || null });
+          })
+        ];
+      }),
+
+      section("connect", "Verbindung hinzufügen", function () {
+        return [
+          row(Object.keys(PLATFORMS).map(function (key) {
+            return button(PLATFORMS[key], function () { setType(key); }, key === type);
+          })),
+          field(name, "Name bei " + PLATFORMS[type], setName),
+          row([
+            button(verified ? "Mit Haken ✓" : "Ohne Haken", function () { setVerified(!verified); }, verified),
+            button("Hinzufügen", function () {
+              if (!name.trim()) return;
+              saveConnections(cleanConnections(connections.concat([{ type: type, name: name.trim(), verified: verified }])));
+              setName("");
+            }, true)
+          ])
+        ];
+      }),
+
+      section("debug", missing.length ? "Diagnose: " + missing.length + " Problem" + (missing.length > 1 ? "e" : "") : "Diagnose: alles OK", function () {
+        return [text(Object.keys(status).map(function (key) {
+          return (status[key] ? "OK: " : "FEHLT: ") + key;
+        }).join("\n") + (chatFields ? "\nChat-Felder: " + chatFields : "") +
+          "\nBanner: Link " + bannerHits.Link + "x, Bild " + bannerHits.Bild + "x")];
+      })
     );
   }
 
   return {
     onLoad: function () {
       if (typeof storage.fakeId !== "string") storage.fakeId = DEFAULT_ID;
-      ["realId", "fakeName", "fakeUsername", "fakeDate", "look", "colors", "banner", "shared", "connections"].forEach(function (key) {
+      ["realId", "fakeName", "fakeUsername", "fakeDate", "look", "colors", "banner", "connections", "badges", "hideReal"].forEach(function (key) {
         if (typeof storage[key] !== "string") storage[key] = "";
       });
-      loaded = true;
-      shared = parse(storage.shared);
+      // Frueher gab es den Schalter getrennt fuer Abzeichen und Verbindungen.
+      if (!storage.hideReal) {
+        storage.hideReal = parse(storage.badges).hide || parse(storage.connections).hide ? "1" : "0";
+      }
       patchAll();
       refresh();
-      loadShared();
     },
     onUnload: function () {
-      loaded = false;
       unpatches.forEach(function (unpatch) { unpatch(); });
       unpatches = [];
       restore();
