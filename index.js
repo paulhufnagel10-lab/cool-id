@@ -127,6 +127,8 @@
     if (Array.isArray(raw.colors) && raw.colors.length === 2 && raw.colors.every(function (c) {
       return typeof c === "number" && c >= 0 && c <= 0xffffff;
     })) look.colors = raw.colors.slice();
+    if (typeof raw.accent === "number" && raw.accent >= 0 && raw.accent <= 0xffffff) look.accent = raw.accent;
+    if (typeof raw.premium === "number") look.premium = raw.premium;
     if (/^https:\/\/\S+$/.test(raw.banner || "")) look.banner = raw.banner;
     return look;
   }
@@ -257,12 +259,14 @@
     if (!look) return;
     if (look.colors) {
       set(profile, "themeColors", look.colors);
-      set(profile, "accentColor", look.colors[0]);
+      set(profile, "accentColor", look.accent === undefined ? look.colors[0] : look.accent);
       // Nur im Profil: Ohne diesen Wert zeichnet Discord keine Profilfarben.
       set(profile, "premiumType", 2);
-    } else if (look.hide) {
+    } else if (look.hide || look.accent !== undefined) {
+      // Ohne Nitro gibt es keinen Farbverlauf, nur die einfache Profilfarbe.
       set(profile, "themeColors", undefined);
-      set(profile, "accentColor", null);
+      set(profile, "accentColor", look.accent === undefined ? null : look.accent);
+      if (look.hide && look.premium !== undefined) set(profile, "premiumType", look.premium);
     }
     if (look.banner) {
       // Ohne eigenen Banner fragt Discord sonst gar nicht erst nach dem Link.
@@ -343,7 +347,7 @@
       Object.keys(looks).forEach(function (id) { dressUser(store.getUser(id)); });
       store.emitChange();
     } catch (e) {}
-    ["UserProfileStore", "PresenceStore"].forEach(function (name) {
+    ["UserProfileStore", "PresenceStore", "ContentInventoryOutboxStore"].forEach(function (name) {
       try { metro.findByStoreName(name).emitChange(); } catch (e) {}
     });
   }
@@ -420,6 +424,11 @@
     return CDN + "banners/" + id + "/" + hash + (hash.indexOf("a_") === 0 ? ".gif" : ".png") + "?size=600";
   }
 
+  /** Den Verlauf gibt es nur mit vollem Nitro (2). Alte Farben ohne Nitro zeigt Discord nicht an. */
+  function gradient(colors, premium) {
+    return premium === undefined || premium === 2 ? colors : null;
+  }
+
   /** Was Discord von der Person schon geladen hat, oder null. */
   function loadedProfile(id) {
     var user = userStore().getUser(id);
@@ -431,7 +440,9 @@
       deco: user.avatarDecorationData,
       plate: user.collectibles && user.collectibles.nameplate,
       effect: profile.profileEffect,
-      colors: profile.themeColors,
+      colors: gradient(profile.themeColors, profile.premiumType),
+      accent: profile.accentColor,
+      premium: profile.premiumType,
       banner: (looks[id] && looks[id].banner) || bannerLink(id, profile.banner || user.banner),
       badges: profile.badges,
       connections: profile.connectedAccounts
@@ -451,7 +462,9 @@
         deco: camel(user.avatar_decoration_data),
         plate: camel(user.collectibles && user.collectibles.nameplate),
         effect: camel(profile.profile_effect),
-        colors: profile.theme_colors,
+        colors: gradient(profile.theme_colors, body.premium_type),
+        accent: profile.accent_color,
+        premium: body.premium_type,
         banner: bannerLink(id, profile.banner || user.banner),
         badges: body.badges,
         connections: body.connected_accounts
@@ -475,27 +488,44 @@
     return 3;
   }
 
-  /** only: "banner", "badges", "activity" oder leer fuer alles. Liefert die Anzahl der Teile. */
+  /**
+   * only: "banner", "badges", "activity" legt nur diesen Teil dazu. Leer baut das
+   * Profil genau nach: Alter Look weg, eigene echte Sachen ausgeblendet.
+   * Liefert die Anzahl der Teile.
+   */
   function copyProfile(id, only) {
     if (!/^\d{17,20}$/.test(id)) return Promise.resolve(0);
     var loadedAlready = loadedProfile(id);
-    return (loadedAlready ? Promise.resolve(loadedAlready) : fetchProfile(id)).then(function (source) {
+    return Promise.all([
+      loadedAlready || fetchProfile(id),
+      !only || only === "activity" ? readHistory(id) : null
+    ]).then(function (results) {
+      var source = results[0], history = results[1];
       var look = cleanLook(only ? { banner: only === "banner" ? source.banner : null } : source);
       var badges = only && only !== "badges" ? [] : cleanBadges(source.badges);
       var connections = only ? [] : cleanConnections(source.connections);
+      var extra = readExtra(id, only);
+      if (history) extra.history = history;
+      if (!only) {
+        clearAll();
+        storage.hideReal = "1";
+      }
       if (look.banner) storage.banner = look.banner;
       if (look.colors) storage.colors = look.colors.map(hex).join(" ");
       if (badges.length) storage.badges = JSON.stringify({ list: cleanBadges(ownBadges().concat(badges)) });
       if (connections.length) {
         storage.connections = JSON.stringify({ list: cleanConnections(ownConnections().concat(connections)) });
       }
-      var extra = readExtra(id, only);
       var identity = only ? 0 : copyIdentity(id, source);
       saveLook(look);
       saveExtra(extra);
       refresh();
-      return identity + Object.keys(look).length + badges.length + connections.length +
-        Object.keys(extra).length + Math.max(0, (extra.activities || []).length - 1);
+      var parts = Object.keys(look).filter(function (key) {
+        return key !== "premium" && !(key === "accent" && look.colors);
+      }).length;
+      return identity + parts + badges.length + connections.length +
+        (extra.widgets ? 1 : 0) + (extra.wishlist ? 1 : 0) +
+        (extra.activities || []).length + (history ? history.entries.length : 0);
     });
   }
 
@@ -506,6 +536,7 @@
   function clearAll() {
     storage.fakeName = storage.fakeUsername = storage.fakeDate = "";
     storage.look = storage.extra = storage.badges = storage.connections = storage.banner = storage.colors = "";
+    storage.hideReal = "0";
     refresh();
   }
 
@@ -613,6 +644,7 @@
     if (hide) look.hide = true;
     if (extra.widgets) look.widgets = decode(extra.widgets);
     if (extra.wishlist) look.wishlist = decode(extra.wishlist);
+    if (extra.history) look.history = swapText(decode(extra.history), ME, ownId);
     if (hide || extra.activities) look.activities = decode(extra.activities || []);
     if (hide || badges.length) look.badges = badges;
     if (hide || connections.length) {
@@ -665,6 +697,57 @@
     return clean;
   }
 
+  // ---- Alte Aktivitaeten ----
+  // Platzhalter fuer die ID der kopierten Person, beim Anzeigen steht dort die eigene.
+  var ME = "$me";
+
+  function swapText(value, from, to) {
+    if (value === from) return to;
+    if (!value || typeof value !== "object" || value instanceof Date) return value;
+    if (Array.isArray(value)) return value.map(function (entry) { return swapText(entry, from, to); });
+    var copy = {};
+    Object.keys(value).forEach(function (key) { copy[key] = swapText(value[key], from, to); });
+    return copy;
+  }
+
+  function cleanHistory(raw) {
+    if (!raw || typeof raw !== "object" || !Array.isArray(raw.entries)) return null;
+    var entries = raw.entries.filter(function (entry) { return entry && typeof entry === "object"; });
+    return entries.length ? Object.assign({}, raw, { entries: entries }) : null;
+  }
+
+  /** Liest den Verlauf aus Discords Speicher, sonst ueber dieselbe Anfrage wie Discord. */
+  function readHistory(id) {
+    function keep(raw) {
+      var history = cleanHistory(raw);
+      if (!history) return null;
+      history = swapText(encode(history), id, ME);
+      history.entries.forEach(function (entry) {
+        // Sonst wuerden kopierte Eintraege nach ein paar Tagen verschwinden.
+        if (typeof entry.expires_at === "string") entry.expires_at = "2099-01-01T00:00:00.000Z";
+      });
+      return history;
+    }
+    var stored = null;
+    try { stored = keep(metro.findByStoreName("ContentInventoryOutboxStore").getUserOutbox(id)); } catch (e) {}
+    if (stored) return Promise.resolve(stored);
+    return Promise.resolve().then(function () {
+      return metro.findByProps("getAPIBaseURL", "get").get({ url: "/content-inventory/users/" + id + "/outbox" });
+    }).then(function (response) { return keep(response.body); }).catch(function () { return null; });
+  }
+
+  function emptyHistory(real) {
+    if (!real || typeof real !== "object") return real;
+    if (!mergedLists.has(real)) mergedLists.set(real, Object.assign({}, real, { entries: [] }));
+    return mergedLists.get(real);
+  }
+
+  function historyLabel(entry) {
+    var info = entry.extra || {};
+    var media = info.media || {};
+    return "Früher: " + (info.game_name || info.activity_name || media.title || info.media_title || "Aktivität");
+  }
+
   function ownExtra() {
     var saved = parse(storage.extra), extra = {};
     if (Array.isArray(saved.widgets) && saved.widgets.length) extra.widgets = saved.widgets;
@@ -673,6 +756,8 @@
       var activities = saved.activities.filter(function (entry) { return entry && typeof entry.name === "string"; });
       if (activities.length) extra.activities = activities;
     }
+    var history = cleanHistory(saved.history);
+    if (history) extra.history = history;
     return extra;
   }
 
@@ -764,6 +849,12 @@
           return found || (look.hide ? null : real);
         }
       });
+    });
+  }
+
+  function patchHistory() {
+    return patchStore("ContentInventoryOutboxStore", {
+      getUserOutbox: function (look, args, real) { return look.history || (look.hide ? emptyHistory(real) : real); }
     });
   }
 
@@ -859,6 +950,7 @@
     });
     tryPatch("Verbindungen ohne Link", patchPlatformLinks);
     patchExtras();
+    tryPatch("Alte Aktivitäten", patchHistory);
     tryPatch("Join-Datum", function () {
       return patcher.after("extractTimestamp", metro.findByProps("extractTimestamp"), function (args, time) {
         return ownId && args[0] === ownId && wanted.time !== null ? wanted.time : time;
@@ -945,6 +1037,7 @@
       return function () {
         var change = {};
         change[key] = null;
+        if (key === "colors") change.accent = null;
         if (key === "banner" || key === "colors") storage[key] = "";
         saveLook(change);
       };
@@ -970,13 +1063,21 @@
     if (look.deco) chips.push(chip("deco", "Rahmen", CDN + "avatar-decoration-presets/" + look.deco.asset + ".png?size=96&passthrough=false", dropLook("deco")));
     if (look.plate) chips.push(chip("plate", "Nameplate", CDN + "assets/collectibles/" + look.plate.asset + "static.png", dropLook("plate")));
     if (look.effect) chips.push(chip("effect", "Profileffekt", look.effect.thumbnailPreviewSrc, dropLook("effect")));
-    if (look.colors) chips.push(chip("colors", "Farben", null, dropLook("colors")));
+    if (look.colors) chips.push(chip("colors", "Farbverlauf", null, dropLook("colors")));
+    else if (look.accent !== undefined) chips.push(chip("accent", "Profilfarbe", null, dropLook("accent")));
     if (look.banner) chips.push(chip("banner", "Banner", look.banner, dropLook("banner")));
     if (extra.widgets) chips.push(chip("widgets", "Board", null, function () { saveExtra({ widgets: null }); }));
     if (extra.wishlist) chips.push(chip("wishlist", "Wunschliste", null, function () { saveExtra({ wishlist: null }); }));
     (extra.activities || []).forEach(function (activity, index) {
       chips.push(chip("a" + index, activityLabel(activity), null, function () {
         saveExtra({ activities: extra.activities.filter(function (other) { return other !== activity; }) });
+      }));
+    });
+    (extra.history ? extra.history.entries : []).forEach(function (entry, index) {
+      chips.push(chip("h" + index, historyLabel(entry), null, function () {
+        saveExtra({ history: Object.assign({}, extra.history, {
+          entries: extra.history.entries.filter(function (other) { return other !== entry; })
+        }) });
       }));
     });
     badges.forEach(function (badge) {
@@ -1005,7 +1106,7 @@
 
       card([
         title("Profil kopieren"),
-        text("Profil der Person öffnen, auch Board und Wunschliste kurz antippen. Dann User-ID kopieren und hier einfügen."),
+        text("Profil der Person öffnen, auch Board und Wunschliste kurz antippen. Dann User-ID kopieren und hier einfügen. Alles kopieren ersetzt deinen bisherigen Look."),
         field(person, "User-ID der Person", setPerson),
         button("Alles kopieren", copy(), true, true),
         row([button("Nur Banner", copy("banner")), button("Nur Abzeichen", copy("badges")), button("Nur Aktivität", copy("activity"))]),
@@ -1075,7 +1176,7 @@
           text("Zwei Profilfarben"),
           field(storage.colors, "#5865F2 #EB459E", function (value) {
             storage.colors = value;
-            saveLook({ colors: parseColors(value) });
+            saveLook({ colors: parseColors(value), accent: null });
           }),
           text("Banner-Link (https)"),
           field(storage.banner, "https://...", function (value) {
