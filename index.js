@@ -95,7 +95,7 @@
   }
 
   // ---- Cosmetics -------------------------------------------------------
-  // Aufbau eines Looks: deco, plate, effect (Objekte), colors [a, b], banner (URL).
+  // Aufbau eines Looks: deco, plate, effect (Objekte), colors [a, b], banner (URL), tag (Guild-Tag).
   var CDN = "https://cdn.discordapp.com/";
   var looks = {};
   var shared = {};
@@ -126,6 +126,11 @@
       };
     }
     if (effect) look.effect = effect;
+    var tag = raw.tag;
+    if (tag && typeof tag.tag === "string" && tag.tag && tag.tag.length <= 8 &&
+        /^\d{17,20}$/.test(tag.identityGuildId) && /^\w+$/.test(tag.badge || "")) {
+      look.tag = { identityGuildId: tag.identityGuildId, identityEnabled: true, tag: tag.tag, badge: tag.badge };
+    }
     if (Array.isArray(raw.colors) && raw.colors.length === 2 && raw.colors.every(function (c) {
       return typeof c === "number" && c >= 0 && c <= 0xffffff;
     })) look.colors = raw.colors.slice();
@@ -139,6 +144,24 @@
     target[key] = value;
   }
 
+  /**
+   * Discord baut den Link selbst aus "banners/<eigene ID>/<Wert>". Mit "../" im Wert
+   * zeigt er auf den kopierten Banner, egal welche Stelle im Programm ihn baut.
+   * Das "a_" vorne sagt Discord, dass der Banner animiert ist.
+   */
+  function bannerValue(link) {
+    var match = /^https:\/\/cdn\.discordapp\.com\/banners\/(\d+)\/(\w+)\./.exec(link);
+    if (!match) return null;
+    return (match[2].indexOf("a_") === 0 ? "a_" : "x") + "/../../" + match[1] + "/" + match[2];
+  }
+
+  function dressBanner(target, link) {
+    var value = bannerValue(link);
+    // Eigene Bild-Links gehen so nicht, dann muss nur irgendein Banner da sein.
+    if (value) set(target, "banner", value);
+    else if (!target.banner) set(target, "banner", "0");
+  }
+
   function dressUser(user) {
     var look = user && looks[user.id];
     if (!look) return;
@@ -148,6 +171,8 @@
         set(user, "avatarDecoration", look.deco);
       }
     }
+    if (look.banner) dressBanner(user, look.banner);
+    if (look.tag) set(user, "primaryGuild", look.tag);
     if (look.plate && (!look.collectibles || user.collectibles !== look.collectibles)) {
       look.collectibles = Object.assign({}, user.collectibles, { nameplate: look.plate });
       set(user, "collectibles", look.collectibles);
@@ -263,8 +288,8 @@
       set(profile, "premiumType", 2);
     }
     if (look.banner) {
-      // Ohne eigenen Banner fragt Discord sonst gar nicht erst nach dem Link.
-      if (!profile.banner) set(profile, "banner", "0");
+      dressBanner(profile, look.banner);
+      bannerHits.Profil++;
       set(profile, "premiumType", 2);
     }
     if (look.effect) {
@@ -288,7 +313,7 @@
   }
 
   // Zaehlt, ueber welchen Weg der Banner ersetzt wurde. Nur zur Fehlersuche.
-  var bannerHits = { Link: 0, Bild: 0 };
+  var bannerHits = { Profil: 0, Link: 0, Bild: 0 };
   var BANNER_PATH = /\/(?:banners\/(\d+)|users\/(\d+)\/banners)\//;
 
   function swapBannerUrl(args, url) {
@@ -444,7 +469,7 @@
     var effect = profile && profile.profileEffect;
     var look = cleanLook({
       deco: user.avatarDecorationData, plate: plate, effect: effect,
-      colors: profile && profile.themeColors, banner: banner
+      colors: profile && profile.themeColors, banner: banner, tag: user.primaryGuild
     });
     if (!Object.keys(look).length) return false;
     if (look.banner) storage.banner = look.banner;
@@ -562,7 +587,7 @@
         storage.banner = value;
         saveLook({ banner: value.trim() || null });
       }),
-      text("Cosmetics und Banner einer anderen Person übernehmen: erst ihr Profil öffnen, dann ihre User-ID eintragen"),
+      text("Cosmetics, Banner und Guild-Tag einer anderen Person übernehmen: erst ihr Profil öffnen, dann ihre User-ID eintragen"),
       field(person, "User-ID", setPerson),
       row([["Alles übernehmen", false], ["Nur Banner übernehmen", true]].map(function (entry) {
         return button(entry[0], function () {
@@ -582,6 +607,7 @@
           });
         });
       })),
+      look.tag ? button("Guild-Tag " + look.tag.tag + " entfernen", function () { saveLook({ tag: null }); }) : null,
       text("Damit andere mit diesem Plugin deinen Look sehen: kopieren und in cosmetics.json auf GitHub einfügen"),
       button("Für andere kopieren", function () {
         if (!ownId) return setNote("Trage zuerst deine echte User-ID ein.");
@@ -729,7 +755,7 @@
         return (status[name] ? "OK: " : "FEHLT: ") + name;
       }).join("\n") + (chatFields ? "\nChat-Felder: " + chatFields : "") +
         "\nBanner: " + (looks[ownId] && looks[ownId].banner ? "gesetzt" : "nicht gesetzt") +
-        ", Link " + bannerHits.Link + "x, Bild " + bannerHits.Bild + "x")
+        ", Profil " + bannerHits.Profil + "x, Link " + bannerHits.Link + "x, Bild " + bannerHits.Bild + "x")
     );
   }
 
