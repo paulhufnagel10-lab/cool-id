@@ -149,6 +149,37 @@
     }
   }
 
+  var DECO_PATH = /avatar-decoration-presets\/[^.?\/]+/;
+  // Feldnamen der Chat-Zeilen, nur zur Fehlersuche in den Einstellungen.
+  var chatFields = "";
+
+  function decoUrl(deco, old) {
+    // Vorhandenen Link anpassen, damit Groesse und Animation wie bei Discord bleiben.
+    if (typeof old === "string" && DECO_PATH.test(old)) {
+      return old.replace(DECO_PATH, "avatar-decoration-presets/" + deco.asset);
+    }
+    try {
+      var url = metro.findByProps("getAvatarDecorationURL")
+        .getAvatarDecorationURL({ avatarDecoration: deco, canAnimate: true });
+      if (typeof url === "string") return url;
+    } catch (e) {}
+    return CDN + "avatar-decoration-presets/" + deco.asset + ".png?size=96&passthrough=true";
+  }
+
+  /** Chat-Zeilen enthalten fertige Links statt Nutzerdaten. */
+  function dressRow(message) {
+    if (!message) return;
+    var fields = Object.keys(message).filter(function (key) { return /avatar|decoration/i.test(key); });
+    if (!chatFields && fields.length) chatFields = fields.join(", ");
+    var look = looks[message.authorId];
+    if (!look || !look.deco) return;
+    var links = fields.filter(function (key) {
+      return /decoration.*ur[il]$/i.test(key) && (message[key] == null || typeof message[key] === "string");
+    });
+    if (!links.length) links = ["avatarDecorationURL"];
+    links.forEach(function (key) { message[key] = decoUrl(look.deco, message[key]); });
+  }
+
   function dressProfile(userId, profile) {
     var look = profile && looks[userId];
     if (!look) return;
@@ -448,6 +479,18 @@
         }
       });
     });
+    tryPatch("Rahmen im Chat (Absender)", function () {
+      return patcher.before("generate", metro.findByName("RowManager").prototype, function (args) {
+        // Nachrichten haben eine eigene Kopie des Nutzers, die getUser nie sieht.
+        var message = args[0] && args[0].message;
+        if (message) dressUser(message.author);
+      });
+    });
+    tryPatch("Rahmen im Chat (Anzeige)", function () {
+      return patcher.after("generate", metro.findByName("RowManager").prototype, function (args, row) {
+        dressRow(row && row.message);
+      });
+    });
     tryPatch("Join-Datum", function () {
       return patcher.after("extractTimestamp", metro.findByProps("extractTimestamp"), function (args, time) {
         return ownId && args[0] === ownId && wanted.time !== null ? wanted.time : time;
@@ -500,7 +543,7 @@
       }),
       text(Object.keys(status).map(function (name) {
         return (status[name] ? "OK: " : "FEHLT: ") + name;
-      }).join("\n"))
+      }).join("\n") + (chatFields ? "\nChat-Felder: " + chatFields : ""))
     );
   }
 
