@@ -95,7 +95,7 @@
   }
 
   // ---- Cosmetics -------------------------------------------------------
-  // Aufbau eines Looks: deco, plate, effect (Objekte), colors [a, b], banner (URL), tag (Guild-Tag).
+  // Aufbau eines Looks: deco, plate, effect (Objekte), colors [a, b], banner (URL).
   var CDN = "https://cdn.discordapp.com/";
   var looks = {};
   var shared = {};
@@ -126,11 +126,6 @@
       };
     }
     if (effect) look.effect = effect;
-    var tag = raw.tag;
-    if (tag && typeof tag.tag === "string" && tag.tag && tag.tag.length <= 8 &&
-        /^\d{17,20}$/.test(tag.identityGuildId) && /^\w+$/.test(tag.badge || "")) {
-      look.tag = { identityGuildId: tag.identityGuildId, identityEnabled: true, tag: tag.tag, badge: tag.badge };
-    }
     if (Array.isArray(raw.colors) && raw.colors.length === 2 && raw.colors.every(function (c) {
       return typeof c === "number" && c >= 0 && c <= 0xffffff;
     })) look.colors = raw.colors.slice();
@@ -144,24 +139,6 @@
     target[key] = value;
   }
 
-  /**
-   * Discord baut den Link selbst aus "banners/<eigene ID>/<Wert>". Mit "../" im Wert
-   * zeigt er auf den kopierten Banner, egal welche Stelle im Programm ihn baut.
-   * Das "a_" vorne sagt Discord, dass der Banner animiert ist.
-   */
-  function bannerValue(link) {
-    var match = /^https:\/\/cdn\.discordapp\.com\/banners\/(\d+)\/(\w+)\./.exec(link);
-    if (!match) return null;
-    return (match[2].indexOf("a_") === 0 ? "a_" : "x") + "/../../" + match[1] + "/" + match[2];
-  }
-
-  function dressBanner(target, link) {
-    var value = bannerValue(link);
-    // Eigene Bild-Links gehen so nicht, dann muss nur irgendein Banner da sein.
-    if (value) set(target, "banner", value);
-    else if (!target.banner) set(target, "banner", "0");
-  }
-
   function dressUser(user) {
     var look = user && looks[user.id];
     if (!look) return;
@@ -171,8 +148,6 @@
         set(user, "avatarDecoration", look.deco);
       }
     }
-    if (look.banner) dressBanner(user, look.banner);
-    if (look.tag) set(user, "primaryGuild", look.tag);
     if (look.plate && (!look.collectibles || user.collectibles !== look.collectibles)) {
       look.collectibles = Object.assign({}, user.collectibles, { nameplate: look.plate });
       set(user, "collectibles", look.collectibles);
@@ -288,10 +263,11 @@
       set(profile, "premiumType", 2);
     }
     if (look.banner) {
-      dressBanner(profile, look.banner);
-      bannerHits.Profil++;
+      // Ohne eigenen Banner fragt Discord sonst gar nicht erst nach dem Link.
+      if (!profile.banner) set(profile, "banner", "0");
       set(profile, "premiumType", 2);
     }
+    if (look.connections) dressConnections(profile, look.connections);
     if (look.effect) {
       set(profile, "profileEffect", look.effect);
       set(profile, "profileEffectId", look.effect.id || look.effect.skuId);
@@ -313,7 +289,7 @@
   }
 
   // Zaehlt, ueber welchen Weg der Banner ersetzt wurde. Nur zur Fehlersuche.
-  var bannerHits = { Profil: 0, Link: 0, Bild: 0 };
+  var bannerHits = { Link: 0, Bild: 0 };
   var BANNER_PATH = /\/(?:banners\/(\d+)|users\/(\d+)\/banners)\//;
 
   function swapBannerUrl(args, url) {
@@ -352,6 +328,8 @@
     if (ownId) {
       var own = cleanLook(ownLook());
       if (Object.keys(own).length) looks[ownId] = own;
+      var connections = buildConnections();
+      if (connections) looks[ownId] = Object.assign({}, looks[ownId], { connections: connections });
     }
     try {
       var store = userStore();
@@ -469,7 +447,7 @@
     var effect = profile && profile.profileEffect;
     var look = cleanLook({
       deco: user.avatarDecorationData, plate: plate, effect: effect,
-      colors: profile && profile.themeColors, banner: banner, tag: user.primaryGuild
+      colors: profile && profile.themeColors, banner: banner
     });
     if (!Object.keys(look).length) return false;
     if (look.banner) storage.banner = look.banner;
@@ -587,7 +565,7 @@
         storage.banner = value;
         saveLook({ banner: value.trim() || null });
       }),
-      text("Cosmetics, Banner und Guild-Tag einer anderen Person übernehmen: erst ihr Profil öffnen, dann ihre User-ID eintragen"),
+      text("Cosmetics und Banner einer anderen Person übernehmen: erst ihr Profil öffnen, dann ihre User-ID eintragen"),
       field(person, "User-ID", setPerson),
       row([["Alles übernehmen", false], ["Nur Banner übernehmen", true]].map(function (entry) {
         return button(entry[0], function () {
@@ -607,7 +585,6 @@
           });
         });
       })),
-      look.tag ? button("Guild-Tag " + look.tag.tag + " entfernen", function () { saveLook({ tag: null }); }) : null,
       text("Damit andere mit diesem Plugin deinen Look sehen: kopieren und in cosmetics.json auf GitHub einfügen"),
       button("Für andere kopieren", function () {
         if (!ownId) return setNote("Trage zuerst deine echte User-ID ein.");
@@ -617,6 +594,125 @@
       note ? text(note, "#ffffff") : null
     );
   }
+
+  // ---- Verbindungen ----------------------------------------------------
+  // Nur fuer das eigene Profil und nur auf diesem Geraet, nie in cosmetics.json.
+  var PLATFORMS = {
+    youtube: "YouTube", twitch: "Twitch", tiktok: "TikTok", instagram: "Instagram",
+    twitter: "X / Twitter", spotify: "Spotify", steam: "Steam", github: "GitHub",
+    roblox: "Roblox", xbox: "Xbox", playstation: "PlayStation", epicgames: "Epic Games",
+    riotgames: "Riot Games", leagueoflegends: "League of Legends", battlenet: "Battle.net",
+    reddit: "Reddit", crunchyroll: "Crunchyroll", bluesky: "Bluesky", mastodon: "Mastodon",
+    facebook: "Facebook", ebay: "eBay", paypal: "PayPal", bungie: "Bungie",
+    "amazon-music": "Amazon Music", domain: "Domain"
+  };
+  var FAKE_ID = "coolid-";
+  // Merkt sich selbst gebaute Listen, damit nichts doppelt angehaengt wird.
+  var madeLists = new WeakMap();
+
+  function ownConnections() {
+    var saved = parse(storage.connections);
+    return {
+      hide: saved.hide === true,
+      list: (Array.isArray(saved.list) ? saved.list : []).filter(function (entry) {
+        return entry && PLATFORMS[entry.type] && typeof entry.name === "string" && entry.name;
+      })
+    };
+  }
+
+  function saveConnections(change) {
+    storage.connections = JSON.stringify(Object.assign(ownConnections(), change));
+    refreshLooks();
+  }
+
+  /** Fertig fuer Discord, oder null, wenn nichts geaendert werden soll. */
+  function buildConnections() {
+    var own = ownConnections();
+    if (!own.hide && !own.list.length) return null;
+    return {
+      hide: own.hide,
+      list: own.list.map(function (entry, index) {
+        return { type: entry.type, id: FAKE_ID + index, name: entry.name, verified: entry.verified !== false };
+      })
+    };
+  }
+
+  function dressConnections(profile, wantedList) {
+    var current = profile.connectedAccounts;
+    // Server-Profile haben keine eigenen Verbindungen.
+    if (!Array.isArray(current) || madeLists.get(current) === wantedList) return;
+    var list = (wantedList.hide ? [] : current).concat(wantedList.list);
+    madeLists.set(list, wantedList);
+    set(profile, "connectedAccounts", list);
+  }
+
+  /** Ohne Link zeichnet Discord die Verbindung, oeffnet beim Antippen aber nichts. */
+  function patchPlatformLinks() {
+    var platforms = metro.findByProps("isSupported", "getByUrl");
+    var undo = [];
+    Object.keys(PLATFORMS).forEach(function (type) {
+      var platform = platforms.get(type);
+      if (!platform || typeof platform.getPlatformUserUrl !== "function") return;
+      undo.push(patcher.after("getPlatformUserUrl", platform, function (args, url) {
+        var account = args[0];
+        var fake = account && String(account.id).indexOf(FAKE_ID) === 0;
+        // Bei undefined wuerde der Patcher den alten Link behalten, deshalb null.
+        return fake ? null : url;
+      }));
+    });
+    if (!undo.length) throw new Error("platforms");
+    return function () { undo.forEach(function (unpatch) { unpatch(); }); };
+  }
+
+  function Connections(props) {
+    vendetta.storage.useProxy(storage);
+    var h = React.createElement;
+    var typeState = React.useState("youtube"), type = typeState[0], setType = typeState[1];
+    var nameState = React.useState(""), name = nameState[0], setName = nameState[1];
+    var verifiedState = React.useState(true), verified = verifiedState[0], setVerified = verifiedState[1];
+    var own = ownConnections();
+
+    function button(label, action, on) {
+      return h(RN.TouchableOpacity, {
+        key: label, onPress: action,
+        style: { backgroundColor: on ? "#5865f2" : "#4e5058", borderRadius: 8, padding: 10, marginTop: 8, marginRight: 8 }
+      }, h(RN.Text, { style: { color: "#ffffff", fontSize: 14 } }, label));
+    }
+    function row(children) {
+      return h(RN.View, { style: { flexDirection: "row", flexWrap: "wrap" } }, children);
+    }
+
+    return h(RN.View, null,
+      props.text("VERBINDUNGEN", "#ffffff"),
+      props.text("Nur Deko: erscheinen in deinem Profil, lassen sich aber nicht anklicken. Nur du siehst sie."),
+      row(Object.keys(PLATFORMS).map(function (key) {
+        return button(PLATFORMS[key], function () { setType(key); }, key === type);
+      })),
+      h(RN.TextInput, {
+        value: name, placeholder: "Name bei " + PLATFORMS[type], placeholderTextColor: "#80848e",
+        autoCorrect: false, autoCapitalize: "none", onChangeText: setName, style: props.style
+      }),
+      row([
+        button(verified ? "Mit Haken ✓" : "Ohne Haken", function () { setVerified(!verified); }, verified),
+        button("Hinzufügen", function () {
+          if (!name.trim()) return;
+          saveConnections({ list: own.list.concat([{ type: type, name: name.trim(), verified: verified }]) });
+          setName("");
+        })
+      ]),
+      own.list.length ? props.text("Antippen zum Entfernen:") : null,
+      row(own.list.map(function (entry, index) {
+        return h(RN.View, { key: String(index) },
+          button("✕ " + PLATFORMS[entry.type] + ": " + entry.name, function () {
+            saveConnections({ list: own.list.filter(function (other, i) { return i !== index; }) });
+          }));
+      })),
+      button(own.hide ? "Echte Verbindungen: ausgeblendet" : "Echte Verbindungen: sichtbar", function () {
+        saveConnections({ hide: !own.hide });
+      }, own.hide)
+    );
+  }
+
   /** Einzeln abgesichert: Aendert Discord eine Stelle, laeuft der Rest weiter. */
   function tryPatch(name, apply) {
     try {
@@ -701,6 +797,7 @@
     tryPatch("Nameplate in Listen", function () {
       return patchGetter("nameplate", function (look) { return look.plate; });
     });
+    tryPatch("Verbindungen ohne Link", patchPlatformLinks);
     tryPatch("Join-Datum", function () {
       return patcher.after("extractTimestamp", metro.findByProps("extractTimestamp"), function (args, time) {
         return ownId && args[0] === ownId && wanted.time !== null ? wanted.time : time;
@@ -751,18 +848,22 @@
         text: text,
         style: { color: "#ffffff", backgroundColor: "#1e1f22", borderRadius: 8, padding: 12, fontSize: 16, marginTop: 8 }
       }),
+      h(Connections, {
+        text: text,
+        style: { color: "#ffffff", backgroundColor: "#1e1f22", borderRadius: 8, padding: 12, fontSize: 16, marginTop: 8 }
+      }),
       text(Object.keys(status).map(function (name) {
         return (status[name] ? "OK: " : "FEHLT: ") + name;
       }).join("\n") + (chatFields ? "\nChat-Felder: " + chatFields : "") +
         "\nBanner: " + (looks[ownId] && looks[ownId].banner ? "gesetzt" : "nicht gesetzt") +
-        ", Profil " + bannerHits.Profil + "x, Link " + bannerHits.Link + "x, Bild " + bannerHits.Bild + "x")
+        ", Link " + bannerHits.Link + "x, Bild " + bannerHits.Bild + "x")
     );
   }
 
   return {
     onLoad: function () {
       if (typeof storage.fakeId !== "string") storage.fakeId = DEFAULT_ID;
-      ["realId", "fakeName", "fakeUsername", "fakeDate", "look", "colors", "banner", "shared"].forEach(function (key) {
+      ["realId", "fakeName", "fakeUsername", "fakeDate", "look", "colors", "banner", "shared", "connections"].forEach(function (key) {
         if (typeof storage[key] !== "string") storage[key] = "";
       });
       loaded = true;
