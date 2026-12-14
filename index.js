@@ -2,7 +2,7 @@
   // Der Loader fuehrt "return <diese Datei>" aus: Die Datei muss deshalb direkt
   // mit dem Ausdruck beginnen und darf nicht mit einem Semikolon enden.
   // Steht in der Diagnose, damit man sieht, ob ein Update angekommen ist.
-  var VERSION = "3.1";
+  var VERSION = "3.2";
   var DEFAULT_ID = "1234";
   var metro = vendetta.metro;
   var patcher = vendetta.patcher;
@@ -138,6 +138,13 @@
     }) && raw.colors.some(function (c) { return c !== null; })) look.colors = raw.colors.slice();
     if (typeof raw.accent === "number" && raw.accent >= 0 && raw.accent <= 0xffffff) look.accent = raw.accent;
     if (typeof raw.premium === "number") look.premium = raw.premium;
+    var tag = raw.tag;
+    if (tag && typeof tag.tag === "string" && tag.tag && /^\d{1,20}$/.test(tag.identityGuildId)) {
+      look.tag = {
+        identityGuildId: tag.identityGuildId, identityEnabled: true, tag: tag.tag.slice(0, 16),
+        badge: /^\w+$/.test(tag.badge || "") ? tag.badge : null
+      };
+    }
     ["banner", "avatar"].forEach(function (key) {
       if (/^https:\/\/\S+$/.test(raw[key] || "")) look[key] = raw[key];
     });
@@ -165,9 +172,29 @@
     return (/\.gif(\?|$)/i.test(url) ? "a_" : "") + "c001" + sum.toString(16);
   }
 
+  /** Macht aus Discords Angabe einen Server-Tag, oder null, wenn die Person keinen zeigt. */
+  function readTag(user) {
+    var raw = user.primaryGuild || user.primary_guild || user.clan;
+    if (!raw || !raw.tag || !(raw.identityEnabled || raw.identity_enabled)) return null;
+    return {
+      identityGuildId: String(raw.identityGuildId || raw.identity_guild_id), tag: raw.tag, badge: raw.badge
+    };
+  }
+
+  function tagBadge(tag) {
+    return tag.badge ? CDN + "clan-badges/" + tag.identityGuildId + "/" + tag.badge + ".png?size=32" : null;
+  }
+
   function dressUser(user) {
     var look = user && looks[user.id];
     if (!look) return;
+    if (look.tag || look.hide) {
+      // Aeltere Discord-Versionen nennen das Feld clan.
+      var tagKey = user.primaryGuild === undefined && user.clan !== undefined ? "clan" : "primaryGuild";
+      var oldTag = user[tagKey];
+      if (oldTag && oldTag.tag && oldTag !== look.tag) look.oldTag = oldTag.tag;
+      if (look.tag || oldTag) set(user, tagKey, look.tag || null);
+    }
     if (look.avatar) set(user, "avatar", imageHash(look.avatar));
     if (look.banner) set(user, "banner", imageHash(look.banner));
     ["bio", "pronouns"].forEach(function (key) {
@@ -186,6 +213,7 @@
     }
   }
 
+  var TAG_PATH = /clan-badges\/\d+\/\w+/;
   var DECO_PATH = /avatar-decoration-presets\/[^.?\/]+/;
   // Feldnamen der Chat-Zeilen, nur zur Fehlersuche in den Einstellungen.
   var chatFields = "";
@@ -222,6 +250,10 @@
       } else if (/^avatarur[il]$/i.test(key) && typeof value === "string" && look && look.avatar) {
         avatarHits.Chat++;
         message[key] = avatarFor(look, value);
+      } else if (typeof value === "string" && look && look.tag && look.tag.badge && TAG_PATH.test(value) && value.length < 400) {
+        message[key] = value.replace(TAG_PATH, "clan-badges/" + look.tag.identityGuildId + "/" + look.tag.badge);
+      } else if (look && look.tag && look.oldTag && value === look.oldTag && /tag|clan/i.test(key)) {
+        message[key] = look.tag.tag;
       } else if (typeof value === "string" && look && look.deco && value.length < 400 && DECO_PATH.test(value)) {
         direct = true;
         message[key] = decoUrl(look.deco, value);
@@ -232,7 +264,7 @@
     if (depth) return;
     if (!chatFields) {
       chatFields = Object.keys(message).filter(function (key) {
-        return /avatar|decoration/i.test(key);
+        return /avatar|decoration|tag|clan|primaryguild/i.test(key);
       }).join(", ");
     }
     if (look && look.deco && !direct) message.avatarDecorationURL = decoUrl(look.deco);
@@ -627,6 +659,7 @@
       plate: user.collectibles && user.collectibles.nameplate,
       effect: profile.profileEffect,
       frame: profile.profileFrame,
+      tag: readTag(user),
       colors: nitroOnly(profile.themeColors, profile.premiumType),
       accent: profile.accentColor,
       premium: profile.premiumType,
@@ -660,6 +693,7 @@
         plate: camel(user.collectibles && user.collectibles.nameplate),
         effect: collectible(1) || camel(profile.profile_effect),
         frame: collectible(3),
+        tag: readTag(user),
         colors: nitroOnly(profile.theme_colors, body.premium_type),
         accent: profile.accent_color,
         premium: body.premium_type,
@@ -1067,6 +1101,10 @@
     } catch (e) { return "Profil noch nicht geladen"; }
   }
 
+  function tagInfo() {
+    try { return (readTag(userStore().getUser(ownId)) || { tag: "keiner" }).tag; } catch (e) { return "unbekannt"; }
+  }
+
   function hits(counts) {
     return Object.keys(counts).map(function (key) { return key + " " + counts[key] + "x"; }).join(", ");
   }
@@ -1283,6 +1321,7 @@
     if (look.pronouns) chips.push(chip("pronouns", "Pronomen: " + look.pronouns, null, dropLook("pronouns")));
     if (look.deco) chips.push(chip("deco", "Rahmen", CDN + "avatar-decoration-presets/" + look.deco.asset + ".png?size=96&passthrough=false", dropLook("deco")));
     if (look.plate) chips.push(chip("plate", "Nameplate", CDN + "assets/collectibles/" + look.plate.asset + "static.png", dropLook("plate")));
+    if (look.tag) chips.push(chip("tag", "Server-Tag: " + look.tag.tag, tagBadge(look.tag), dropLook("tag")));
     if (look.frame) chips.push(chip("frame", "Profilrahmen", null, dropLook("frame")));
     if (look.effect) chips.push(chip("effect", "Profileffekt", look.effect.thumbnailPreviewSrc, dropLook("effect")));
     if (look.colors) chips.push(chip("colors", "Farbverlauf", null, dropLook("colors")));
@@ -1432,7 +1471,7 @@
         return [text(Object.keys(status).map(function (key) {
           return (status[key] ? "OK: " : "FEHLT: ") + key;
         }).join("\n") + (chatFields ? "\nChat-Felder: " + chatFields : "") +
-          "\nFarben: " + colorInfo() + "\nBanner: " + hits(bannerHits) + "\nProfilbild: " + hits(avatarHits) +
+          "\nFarben: " + colorInfo() + "\nServer-Tag: " + tagInfo() + "\nBanner: " + hits(bannerHits) + "\nProfilbild: " + hits(avatarHits) +
           "\nGewählt: " + (Object.keys(look).join(", ") || "nichts") + "\nVersion: " + VERSION)];
       })
     );
