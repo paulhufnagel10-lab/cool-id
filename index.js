@@ -426,6 +426,8 @@
     var profile = metro.findByStoreName("UserProfileStore").getUserProfile(id);
     if (!user || !profile || !Array.isArray(profile.badges)) return null;
     return {
+      globalName: user.globalName,
+      username: user.username,
       deco: user.avatarDecorationData,
       plate: user.collectibles && user.collectibles.nameplate,
       effect: profile.profileEffect,
@@ -444,6 +446,8 @@
     return metro.findByProps("getAPIBaseURL", "get").get({ url: "/users/" + id + "/profile" }).then(function (response) {
       var body = response.body || {}, user = body.user || {}, profile = body.user_profile || {};
       return {
+        globalName: user.global_name,
+        username: user.username,
         deco: camel(user.avatar_decoration_data),
         plate: camel(user.collectibles && user.collectibles.nameplate),
         effect: camel(profile.profile_effect),
@@ -453,6 +457,22 @@
         connections: body.connected_accounts
       };
     });
+  }
+
+  /** Das Erstellungsdatum steckt in jeder Discord-ID. Format: 13.5.2015 */
+  function joinDate(id) {
+    var date = new Date(Math.floor(Number(id) / 4194304) + 1420070400000);
+    return date.getDate() + "." + (date.getMonth() + 1) + "." + date.getFullYear();
+  }
+
+  /** Liefert die Anzahl der uebernommenen Angaben. */
+  function copyIdentity(id, source) {
+    storage.fakeDate = joinDate(id);
+    if (!source.username) return 1;
+    storage.fakeUsername = source.username;
+    // Ohne eigenen Anzeigenamen zeigt Discord den Username.
+    storage.fakeName = source.globalName || source.username;
+    return 3;
   }
 
   /** only: "banner", "badges", "activity" oder leer fuer alles. Liefert die Anzahl der Teile. */
@@ -470,9 +490,11 @@
         storage.connections = JSON.stringify({ list: cleanConnections(ownConnections().concat(connections)) });
       }
       var extra = readExtra(id, only);
+      var identity = only ? 0 : copyIdentity(id, source);
       saveLook(look);
       saveExtra(extra);
-      return Object.keys(look).length + badges.length + connections.length +
+      refresh();
+      return identity + Object.keys(look).length + badges.length + connections.length +
         Object.keys(extra).length + Math.max(0, (extra.activities || []).length - 1);
     });
   }
@@ -482,8 +504,9 @@
   }
 
   function clearAll() {
+    storage.fakeName = storage.fakeUsername = storage.fakeDate = "";
     storage.look = storage.extra = storage.badges = storage.connections = storage.banner = storage.colors = "";
-    refreshLooks();
+    refresh();
   }
 
   function parseColors(text) {
@@ -937,6 +960,13 @@
     }
 
     var chips = [];
+    [["fakeName", "Name: "], ["fakeUsername", "Username: "], ["fakeDate", "Join-Datum: "]].forEach(function (entry) {
+      if (!storage[entry[0]]) return;
+      chips.push(chip(entry[0], entry[1] + storage[entry[0]], null, function () {
+        storage[entry[0]] = "";
+        refresh();
+      }));
+    });
     if (look.deco) chips.push(chip("deco", "Rahmen", CDN + "avatar-decoration-presets/" + look.deco.asset + ".png?size=96&passthrough=false", dropLook("deco")));
     if (look.plate) chips.push(chip("plate", "Nameplate", CDN + "assets/collectibles/" + look.plate.asset + "static.png", dropLook("plate")));
     if (look.effect) chips.push(chip("effect", "Profileffekt", look.effect.thumbnailPreviewSrc, dropLook("effect")));
