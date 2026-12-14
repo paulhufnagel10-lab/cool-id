@@ -1,8 +1,8 @@
 {
   "name": "Cool ID",
-  "description": "Own copy ID, display name, username and join date (client-side only).",
+  "description": "Own copy ID, name, join date and cosmetics (client-side only).",
   "authors": [{ "name": "me", "id": "0" }],
   "main": "index.js",
-  "hash": "571aa7bfadfcc2093e1d31a7a3929fb1c55db948d8e957f75fad5ba4fb13e4c1",
+  "hash": "e6900a1a3e44510ca093500a04fc661059455e4d5b7ec12a0292346e8d13aa6a",
   "vendetta": { "icon": "ic_copy_message_link" }
 }
