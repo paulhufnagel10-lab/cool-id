@@ -266,7 +266,8 @@
       // Ohne Nitro gibt es keinen Farbverlauf, nur die einfache Profilfarbe.
       set(profile, "themeColors", undefined);
       set(profile, "accentColor", look.accent === undefined ? null : look.accent);
-      if (look.hide && look.premium !== undefined) set(profile, "premiumType", look.premium);
+      // Mit dem eigenen Nitro wuerde Discord aus der Profilfarbe selbst einen Verlauf machen.
+      if (look.hide) set(profile, "premiumType", look.premium || 0);
     }
     if (look.banner) {
       // Ohne eigenen Banner fragt Discord sonst gar nicht erst nach dem Link.
@@ -424,9 +425,12 @@
     return CDN + "banners/" + id + "/" + hash + (hash.indexOf("a_") === 0 ? ".gif" : ".png") + "?size=600";
   }
 
-  /** Den Verlauf gibt es nur mit vollem Nitro (2). Alte Farben ohne Nitro zeigt Discord nicht an. */
-  function gradient(colors, premium) {
-    return premium === undefined || premium === 2 ? colors : null;
+  /**
+   * Verlauf und Banner gibt es nur mit vollem Nitro (2). Ohne Nitro liefert Discord
+   * 0 oder null. Nur wenn die Angabe ganz fehlt, zaehlt, was im Profil steht.
+   */
+  function nitroOnly(value, premium) {
+    return premium === undefined || premium === 2 ? value : null;
   }
 
   /** Was Discord von der Person schon geladen hat, oder null. */
@@ -440,10 +444,10 @@
       deco: user.avatarDecorationData,
       plate: user.collectibles && user.collectibles.nameplate,
       effect: profile.profileEffect,
-      colors: gradient(profile.themeColors, profile.premiumType),
+      colors: nitroOnly(profile.themeColors, profile.premiumType),
       accent: profile.accentColor,
       premium: profile.premiumType,
-      banner: (looks[id] && looks[id].banner) || bannerLink(id, profile.banner || user.banner),
+      banner: (looks[id] && looks[id].banner) || nitroOnly(bannerLink(id, profile.banner || user.banner), profile.premiumType),
       badges: profile.badges,
       connections: profile.connectedAccounts
     };
@@ -462,10 +466,10 @@
         deco: camel(user.avatar_decoration_data),
         plate: camel(user.collectibles && user.collectibles.nameplate),
         effect: camel(profile.profile_effect),
-        colors: gradient(profile.theme_colors, body.premium_type),
+        colors: nitroOnly(profile.theme_colors, body.premium_type),
         accent: profile.accent_color,
         premium: body.premium_type,
-        banner: bannerLink(id, profile.banner || user.banner),
+        banner: nitroOnly(bannerLink(id, profile.banner || user.banner), body.premium_type),
         badges: body.badges,
         connections: body.connected_accounts
       };
@@ -858,6 +862,16 @@
     });
   }
 
+  /** Was Discord gerade fuer das eigene Profil sieht. Nur zur Fehlersuche. */
+  function colorInfo() {
+    try {
+      var profile = metro.findByStoreName("UserProfileStore").getUserProfile(ownId);
+      return "Nitro " + profile.premiumType + ", Verlauf " + (profile.themeColors || "keiner") +
+        ", Farbe " + profile.accentColor + ", Banner " + (profile.banner ? "ja" : "nein") +
+        ", Nutzer-Nitro " + userStore().getUser(ownId).premiumType;
+    } catch (e) { return "Profil noch nicht geladen"; }
+  }
+
   function activityLabel(activity) {
     var start = activity.timestamps && Number(activity.timestamps.start);
     var hours = start ? Math.floor((Date.now() - start) / 3600000) : 0;
@@ -1207,7 +1221,7 @@
         return [text(Object.keys(status).map(function (key) {
           return (status[key] ? "OK: " : "FEHLT: ") + key;
         }).join("\n") + (chatFields ? "\nChat-Felder: " + chatFields : "") +
-          "\nBanner: Link " + bannerHits.Link + "x, Bild " + bannerHits.Bild + "x")];
+          "\nFarben: " + colorInfo() + "\nBanner: Link " + bannerHits.Link + "x, Bild " + bannerHits.Bild + "x")];
       })
     );
   }
