@@ -2,7 +2,7 @@
   // Der Loader fuehrt "return <diese Datei>" aus: Die Datei muss deshalb direkt
   // mit dem Ausdruck beginnen und darf nicht mit einem Semikolon enden.
   // Steht in der Diagnose, damit man sieht, ob ein Update angekommen ist.
-  var VERSION = "3.5";
+  var VERSION = "3.6";
   var DEFAULT_ID = "1234";
   var metro = vendetta.metro;
   var patcher = vendetta.patcher;
@@ -274,7 +274,7 @@
   // Nur fuer die Anzeige: Waehrend Discord eine Chat-Zeile baut, steht in der Nachricht
   // ein frueheres Datum. Danach bekommt sie sofort ihr echtes zurueck.
   var DAY = 24 * 3600000;
-  var timeHits = { Nachrichten: 0 };
+  var timeHits = { Nachrichten: 0, Liste: 0 };
   // Was gerade geaendert ist, fuer jede Chat-Zeile ein Eintrag.
   var shifting = [];
   var shiftedId = null, shiftedBy = 0;
@@ -312,7 +312,7 @@
 
   function shiftsMessage(message) {
     if (!message || typeof message !== "object") return false;
-    if (storage.shiftAll === "1") return true;
+    if (shiftsOthers()) return true;
     var author = (message.author && message.author.id) || message.authorId;
     return !!ownId && author === ownId;
   }
@@ -350,6 +350,7 @@
       entry = { message: message, holder: holder };
     }
     timeHits.Nachrichten++;
+    if (!shiftsOthers()) ownMessages[message.id] = true;
     shiftedId = message.id;
     shiftedBy = ms;
     shifting.push(entry);
@@ -359,9 +360,56 @@
     unshift(shifting.pop());
   }
 
+  function shiftsOthers() {
+    return storage.shiftAll === "1";
+  }
+
+  // ---- Zeit in der Chat-Liste ----
+  // Neben jedem Chat steht, wie lange die letzte Nachricht her ist. Discord liest das
+  // aus der ID dieser Nachricht, deshalb wird hier fuer genau diese IDs verschoben.
+  var ownMessages = {};
+  var lastIds = null, lastIdsAt = 0;
+
+  /** Letzte Nachricht jedes Chats: Nachrichten-ID -> Chat-ID. Nur alle 2 Sekunden neu. */
+  function lastMessages() {
+    if (lastIds && Date.now() - lastIdsAt < 2000) return lastIds;
+    lastIds = {};
+    lastIdsAt = Date.now();
+    try {
+      var store = metro.findByStoreName("ChannelStore");
+      var channels = (store.getMutablePrivateChannels && store.getMutablePrivateChannels()) || {};
+      Object.keys(channels).forEach(function (key) {
+        var channel = channels[key];
+        if (channel && channel.lastMessageId) lastIds[channel.lastMessageId] = channel.id;
+      });
+    } catch (e) {}
+    return lastIds;
+  }
+
+  function writtenByMe(channelId, messageId) {
+    if (ownMessages[messageId]) return true;
+    var message = null;
+    try { message = metro.findByStoreName("MessageStore").getMessage(channelId, messageId); } catch (e) {}
+    var author = message && ((message.author && message.author.id) || message.authorId);
+    return !!ownId && author === ownId;
+  }
+
+  /** Um wie viel die Zeit zu dieser ID frueher sein soll, sonst 0. */
+  function listShift(id) {
+    var ms = parseShift(storage.shiftWeeks);
+    if (!ms || typeof id !== "string" || id === ownId) return 0;
+    var channel = lastMessages()[id];
+    if (!channel || !(shiftsOthers() || writtenByMe(channel, id))) return 0;
+    timeHits.Liste++;
+    return ms;
+  }
+
   /** Damit offene Chats sofort neu zeichnen. */
   function redrawMessages() {
-    try { metro.findByStoreName("MessageStore").emitChange(); } catch (e) {}
+    lastIds = null;
+    ["MessageStore", "ChannelStore"].forEach(function (name) {
+      try { metro.findByStoreName(name).emitChange(); } catch (e) {}
+    });
   }
 
   /** Letzte Station vor Androids eigener Chat-Ansicht. */
@@ -1583,7 +1631,8 @@
       return patcher.after("extractTimestamp", metro.findByProps("extractTimestamp"), function (args, time) {
         if (ownId && args[0] === ownId && wanted.time !== null) return wanted.time;
         // Manche Ansichten lesen die Uhrzeit aus der Nachrichten-ID.
-        return shiftedId && args[0] === shiftedId ? time - shiftedBy : time;
+        if (shiftedId && args[0] === shiftedId) return time - shiftedBy;
+        return time - listShift(args[0]);
       });
     });
   }
@@ -1845,7 +1894,7 @@
             storage.shiftAll = storage.shiftAll === "1" ? "0" : "1";
             redrawMessages();
           }, storage.shiftAll === "1"),
-          text("Nur auf deinem Handy. Öffne den Chat danach neu.")
+          text("Gilt auch für die Zeit neben jedem Chat in der Liste. Nur auf deinem Handy. Öffne den Chat danach neu.")
         ];
       }),
 

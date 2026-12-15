@@ -3,6 +3,6 @@
   "description": "Own copy ID, name, join date and cosmetics (client-side only).",
   "authors": [{ "name": "me", "id": "0" }],
   "main": "index.js",
-  "hash": "d216a38bf4dab1c081839382035bc263a92b0086908e2fd2d559d8f999894c68",
+  "hash": "e45520df692a7e327d58f4fb646a126e9bf9d5830c5983abe667e828fb160fd4",
   "vendetta": { "icon": "ic_copy_message_link" }
 }
