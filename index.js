@@ -2,7 +2,7 @@
   // Der Loader fuehrt "return <diese Datei>" aus: Die Datei muss deshalb direkt
   // mit dem Ausdruck beginnen und darf nicht mit einem Semikolon enden.
   // Steht in der Diagnose, damit man sieht, ob ein Update angekommen ist.
-  var VERSION = "3.4";
+  var VERSION = "3.5";
   var DEFAULT_ID = "1234";
   var metro = vendetta.metro;
   var patcher = vendetta.patcher;
@@ -264,10 +264,104 @@
     if (depth) return;
     if (!chatFields) {
       chatFields = Object.keys(message).filter(function (key) {
-        return /avatar|decoration|tag|clan|primaryguild/i.test(key);
+        return /avatar|decoration|tag|clan|primaryguild|time|date/i.test(key);
       }).join(", ");
     }
     if (look && look.deco && !direct) message.avatarDecorationURL = decoUrl(look.deco);
+  }
+
+  // ---- Nachrichten-Datum -----------------------------------------------
+  // Nur fuer die Anzeige: Waehrend Discord eine Chat-Zeile baut, steht in der Nachricht
+  // ein frueheres Datum. Danach bekommt sie sofort ihr echtes zurueck.
+  var DAY = 24 * 3600000;
+  var timeHits = { Nachrichten: 0 };
+  // Was gerade geaendert ist, fuer jede Chat-Zeile ein Eintrag.
+  var shifting = [];
+  var shiftedId = null, shiftedBy = 0;
+
+  /** "10" sind 10 Wochen, "3t" oder "3d" sind 3 Tage. Liefert Millisekunden. */
+  function parseShift(text) {
+    var match = /^(\d{1,4}(?:[.,]\d+)?)\s*([wtd]?)/i.exec(String(text || "").trim());
+    if (!match) return 0;
+    var amount = parseFloat(match[1].replace(",", "."));
+    var ms = amount * DAY * (/[td]/i.test(match[2]) ? 1 : 7);
+    return ms > 0 && ms <= 20 * 365 * DAY ? ms : 0;
+  }
+
+  function shiftLabel() {
+    var text = String(storage.shiftWeeks || "").trim();
+    if (!parseShift(text)) return "";
+    var amount = /^[\d.,]+/.exec(text)[0];
+    return amount + (/[td]/i.test(text) ? " Tage" : " Wochen") + " früher";
+  }
+
+  /** Gleiche Form wie vorher: Datum, moment-Objekt, Zahl oder Text. */
+  function earlier(value, ms) {
+    if (value == null) return value;
+    if (value instanceof Date) return new Date(value.getTime() - ms);
+    if (typeof value === "number") return value - ms;
+    if (typeof value === "string") {
+      var time = Date.parse(value);
+      return isNaN(time) ? value : new Date(time - ms).toISOString();
+    }
+    if (typeof value.clone === "function" && typeof value.subtract === "function") {
+      return value.clone().subtract(ms, "milliseconds");
+    }
+    return value;
+  }
+
+  function shiftsMessage(message) {
+    if (!message || typeof message !== "object") return false;
+    if (storage.shiftAll === "1") return true;
+    var author = (message.author && message.author.id) || message.authorId;
+    return !!ownId && author === ownId;
+  }
+
+  function unshift(entry) {
+    if (!entry) return;
+    if (entry.holder) entry.holder.message = entry.message;
+    else Object.keys(entry.saved).forEach(function (key) { entry.message[key] = entry.saved[key]; });
+    if (shiftedId === entry.message.id) shiftedId = null;
+  }
+
+  function shiftRowBefore(args) {
+    // Falls eine Zeile mittendrin abgebrochen ist, nichts verschoben lassen.
+    if (shifting.length > 20) shifting.splice(0).forEach(unshift);
+    var holder = args[0], message = holder && holder.message, ms = parseShift(storage.shiftWeeks);
+    if (!ms || !shiftsMessage(message)) return void shifting.push(null);
+    var saved = {};
+    ["timestamp", "editedTimestamp"].forEach(function (key) {
+      if (message[key] != null) saved[key] = message[key];
+    });
+    var entry = { message: message, saved: saved };
+    try {
+      Object.keys(saved).forEach(function (key) { message[key] = earlier(saved[key], ms); });
+      if (saved.timestamp !== undefined && message.timestamp === saved.timestamp) throw new Error("fest");
+    } catch (e) {
+      // Geschuetzte Nachricht: echte zuruecksetzen und eine Kopie unterschieben.
+      Object.keys(saved).forEach(function (key) { try { message[key] = saved[key]; } catch (x) {} });
+      var fields = Object.getOwnPropertyDescriptors(message);
+      Object.keys(saved).forEach(function (key) {
+        fields[key] = { value: earlier(saved[key], ms), writable: true, configurable: true, enumerable: true };
+      });
+      var copy = Object.create(Object.getPrototypeOf(message), fields);
+      try { holder.message = copy; } catch (x) {}
+      if (holder.message !== copy) return void shifting.push(null);
+      entry = { message: message, holder: holder };
+    }
+    timeHits.Nachrichten++;
+    shiftedId = message.id;
+    shiftedBy = ms;
+    shifting.push(entry);
+  }
+
+  function shiftRowAfter() {
+    unshift(shifting.pop());
+  }
+
+  /** Damit offene Chats sofort neu zeichnen. */
+  function redrawMessages() {
+    try { metro.findByStoreName("MessageStore").emitChange(); } catch (e) {}
   }
 
   /** Letzte Station vor Androids eigener Chat-Ansicht. */
@@ -1466,6 +1560,16 @@
       var native = (RN.NativeModules && RN.NativeModules.DCDChatManager) || metro.findByProps("updateRows");
       return patcher.before("updateRows", native, dressNativeRows);
     });
+    tryPatch("Nachrichten-Datum", function () {
+      var proto = metro.findByName("RowManager").prototype;
+      var undo = [patcher.before("generate", proto, shiftRowBefore), patcher.after("generate", proto, shiftRowAfter)];
+      // Rueckwaerts loesen, damit nichts von uns haengen bleibt.
+      undo.reverse();
+      return function () {
+        undo.forEach(function (unpatch) { unpatch(); });
+        shifting.splice(0).forEach(unshift);
+      };
+    });
     tryPatch("Rahmen in Listen", function () {
       return patchGetter("avatarDecoration", function (look) { return look.deco; });
     });
@@ -1477,7 +1581,9 @@
     tryPatch("Alte Aktivitäten", patchHistory);
     tryPatch("Join-Datum", function () {
       return patcher.after("extractTimestamp", metro.findByProps("extractTimestamp"), function (args, time) {
-        return ownId && args[0] === ownId && wanted.time !== null ? wanted.time : time;
+        if (ownId && args[0] === ownId && wanted.time !== null) return wanted.time;
+        // Manche Ansichten lesen die Uhrzeit aus der Nachrichten-ID.
+        return shiftedId && args[0] === shiftedId ? time - shiftedBy : time;
       });
     });
   }
@@ -1727,6 +1833,22 @@
         ];
       }),
 
+      section("time", "Nachrichten-Datum" + (shiftLabel() ? ": " + shiftLabel() : ""), function () {
+        return [
+          text("Zahl allein = Wochen, mit t = Tage. Leer = echtes Datum."),
+          field(storage.shiftWeeks, "10   oder   3t", function (value) {
+            storage.shiftWeeks = value;
+            redrawMessages();
+          }),
+          storage.shiftWeeks && !parseShift(storage.shiftWeeks) ? text("Nicht erkannt. Beispiele: 10, 7, 1,5 oder 3t", "#f23f43") : null,
+          button(storage.shiftAll === "1" ? "Gilt für: alle Nachrichten" : "Gilt für: nur meine Nachrichten", function () {
+            storage.shiftAll = storage.shiftAll === "1" ? "0" : "1";
+            redrawMessages();
+          }, storage.shiftAll === "1"),
+          text("Nur auf deinem Handy. Öffne den Chat danach neu.")
+        ];
+      }),
+
       section("connect", "Verbindung hinzufügen", function () {
         return [
           row(Object.keys(PLATFORMS).map(function (key) {
@@ -1748,7 +1870,7 @@
         return [text(Object.keys(status).map(function (key) {
           return (status[key] ? "OK: " : "FEHLT: ") + key;
         }).join("\n") + (chatFields ? "\nChat-Felder: " + chatFields : "") +
-          "\nFarben: " + colorInfo() + (storage.colorSource ? "\nVerlauf der Person: " + storage.colorSource : "") + "\nProfil-Verlauf: " + hits(themeHits) + "\nServer-Tag: " + tagInfo() + "\nBanner: " + hits(bannerHits) + "\nProfilbild: " + hits(avatarHits) +
+          "\nFarben: " + colorInfo() + (storage.colorSource ? "\nVerlauf der Person: " + storage.colorSource : "") + "\nProfil-Verlauf: " + hits(themeHits) + "\nNachrichten-Datum: " + hits(timeHits) + "\nServer-Tag: " + tagInfo() + "\nBanner: " + hits(bannerHits) + "\nProfilbild: " + hits(avatarHits) +
           "\nGewählt: " + (Object.keys(look).join(", ") || "nichts") + "\nVersion: " + VERSION)];
       })
     );
@@ -1757,7 +1879,7 @@
   return {
     onLoad: function () {
       if (typeof storage.fakeId !== "string") storage.fakeId = DEFAULT_ID;
-      ["realId", "fakeName", "fakeUsername", "fakeDate", "look", "colors", "banner", "connections", "badges", "extra", "hideReal", "copiedId", "wishId", "colorSource"].forEach(function (key) {
+      ["realId", "fakeName", "fakeUsername", "fakeDate", "look", "colors", "banner", "connections", "badges", "extra", "hideReal", "copiedId", "wishId", "colorSource", "shiftWeeks", "shiftAll"].forEach(function (key) {
         if (typeof storage[key] !== "string") storage[key] = "";
       });
       // Frueher gab es den Schalter getrennt fuer Abzeichen und Verbindungen.
