@@ -2,7 +2,7 @@
   // Der Loader fuehrt "return <diese Datei>" aus: Die Datei muss deshalb direkt
   // mit dem Ausdruck beginnen und darf nicht mit einem Semikolon enden.
   // Steht in der Diagnose, damit man sieht, ob ein Update angekommen ist.
-  var VERSION = "3.8";
+  var VERSION = "3.9";
   var DEFAULT_ID = "1234";
   var metro = vendetta.metro;
   var patcher = vendetta.patcher;
@@ -92,9 +92,11 @@
 
   function refresh() {
     var next = Object.create(null);
-    slots().forEach(function (config) {
+    var list = slots(), at = slotIndex(list.length);
+    // Dieselbe echte ID in mehreren Tabs ist erlaubt: Es gilt der Tab, der gerade offen
+    // ist. Er kommt deshalb zuerst, danach die anderen.
+    [list[at]].concat(list.filter(function (config, index) { return index !== at; })).forEach(function (config) {
       var id = validId(config.realId);
-      // Dieselbe ID bei zwei Accounts: Es gilt der erste.
       if (!id || next[id]) return;
       next[id] = {
         config: config,
@@ -1971,8 +1973,10 @@
     var accounts = slots(), at = slotIndex(accounts.length), many = accounts.length > 1;
     var myId = validId(storage.realId);
     var idWrong = !myId;
-    // Die gleiche echte ID schon bei einem Account davor: Dort gilt sie.
-    var firstWithId = myId ? accounts.map(function (config) { return validId(config.realId); }).indexOf(myId) : at;
+    // Andere Tabs mit derselben echten ID. Kein Fehler: Es gilt einfach der offene Tab.
+    var sameId = myId ? accounts.map(function (config, index) {
+      return index !== at && validId(config.realId) === myId ? index + 1 : 0;
+    }).filter(Boolean) : [];
     var dateWrong = storage.fakeDate && parseDate(storage.fakeDate) === null;
     var missing = Object.keys(status).filter(function (key) { return !status[key]; });
 
@@ -1995,7 +1999,7 @@
         text("Darunter deine echte User-ID. Dieser Account sieht dann so aus."),
         setting("realId", "17 bis 20 Ziffern"),
         idWrong ? text("Noch keine echte User-ID: Dieser Account ändert noch nichts. Wechseln geht trotzdem jederzeit oben.") : null,
-        firstWithId < at ? text("Diese ID hat schon Account " + (firstWithId + 1) + ". Dort gilt sie, hier nicht.", "#f23f43") : null,
+        sameId.length ? text("Account " + sameId.join(", ") + " hat dieselbe echte ID. Kein Problem: Es gilt immer der Tab, den du gerade offen hast.") : null,
         button("Alles kopieren", copy(), true, true),
         row([button("Nur Banner", copy("banner")), button("Nur Abzeichen", copy("badges")), button("Nur Aktivität", copy("activity"))]),
         note ? text(note, "#ffffff") : null,
