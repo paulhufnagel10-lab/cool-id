@@ -2,7 +2,7 @@
   // Der Loader fuehrt "return <diese Datei>" aus: Die Datei muss deshalb direkt
   // mit dem Ausdruck beginnen und darf nicht mit einem Semikolon enden.
   // Steht in der Diagnose, damit man sieht, ob ein Update angekommen ist.
-  var VERSION = "3.6";
+  var VERSION = "3.7";
   var DEFAULT_ID = "1234";
   var metro = vendetta.metro;
   var patcher = vendetta.patcher;
@@ -12,12 +12,14 @@
 
   var unpatches = [];
   var status = {};
-  // Zwischenspeicher: getUser wird extrem oft aufgerufen.
-  var wanted = { globalName: "", username: "", time: null };
-  // Wird nicht erkannt, sondern in den Einstellungen eingetragen.
+  // Meine Accounts: echte ID -> Wunschname, Datum, Kopier-ID und Einstellungen.
+  // Wird nicht erkannt, sondern in den Einstellungen eingetragen. Ohne Prototyp,
+  // damit kein beliebiger Text wie "constructor" als Account gilt.
+  var mine = Object.create(null);
+  // Der Account, der gerade in den Einstellungen gewaehlt ist.
   var ownId = null;
   var records = [];
-  var real = {};
+  var real = Object.create(null);
 
   var MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
   var GERMAN = { "mär": 2, "mrz": 2, "mai": 4, "okt": 9, "dez": 11 };
@@ -48,52 +50,126 @@
     return metro.findByStoreName("UserStore");
   }
 
-  function remember(user) {
+  function remember(user, wish) {
     for (var i = 0; i < records.length; i++) if (records[i].user === user) return records[i];
+    var known = real[user.id] || (real[user.id] = {});
     var entry = { user: user };
     ["globalName", "username"].forEach(function (key) {
       // Discord kopiert Nutzer manchmal samt schon geaendertem Namen.
-      var copied = wanted[key] && user[key] === wanted[key] && key in real;
-      entry[key] = copied ? real[key] : user[key];
-      real[key] = entry[key];
+      var copied = wish[key] && user[key] === wish[key] && key in known;
+      entry[key] = copied ? known[key] : user[key];
+      known[key] = entry[key];
     });
     records.push(entry);
     return entry;
   }
 
   function rename(user) {
-    if (!user || user.id !== ownId) return;
-    var entry = remember(user);
-    var globalName = wanted.globalName || entry.globalName;
-    var username = wanted.username || entry.username;
+    var wish = user && mine[user.id];
+    if (!wish) return;
+    var entry = remember(user, wish);
+    var globalName = wish.globalName || entry.globalName;
+    var username = wish.username || entry.username;
     if (user.globalName !== globalName) user.globalName = globalName;
     if (user.username !== username) user.username = username;
   }
 
-  function restore() {
-    records.forEach(function (entry) {
+  /** Echte Namen zurueck. Accounts in keep bleiben umbenannt. */
+  function restore(keep) {
+    records = records.filter(function (entry) {
+      if (keep && keep[entry.user.id]) return true;
       entry.user.globalName = entry.globalName;
       entry.user.username = entry.username;
+      return false;
     });
-    records = [];
-    real = {};
+    Object.keys(real).forEach(function (id) { if (!keep || !keep[id]) delete real[id]; });
+  }
+
+  function validId(text) {
+    var id = String(text || "").trim();
+    return /^\d{17,20}$/.test(id) ? id : null;
   }
 
   function refresh() {
-    var id = (storage.realId || "").trim();
-    id = /^\d{17,20}$/.test(id) ? id : null;
-    if (id !== ownId) restore();
-    ownId = id;
-    wanted.globalName = (storage.fakeName || "").trim();
-    wanted.username = (storage.fakeUsername || "").trim();
-    wanted.time = parseDate(storage.fakeDate);
+    var next = Object.create(null);
+    slots().forEach(function (config) {
+      var id = validId(config.realId);
+      // Dieselbe ID bei zwei Accounts: Es gilt der erste.
+      if (!id || next[id]) return;
+      next[id] = {
+        config: config,
+        globalName: String(config.fakeName || "").trim(),
+        username: String(config.fakeUsername || "").trim(),
+        time: parseDate(config.fakeDate)
+      };
+    });
+    restore(next);
+    mine = next;
+    ownId = validId(storage.realId);
     try {
       var store = userStore();
-      if (ownId) rename(store.getUser(ownId));
+      Object.keys(mine).forEach(function (id) { rename(store.getUser(id)); });
       records.forEach(function (entry) { rename(entry.user); });
       store.emitChange();
     } catch (e) {}
     refreshLooks();
+  }
+
+  // ---- Mehrere Accounts ------------------------------------------------
+  // Jeder Account hat eigene Einstellungen. Der gewaehlte steht direkt im Speicher,
+  // alle zusammen in storage.accounts. Alle gelten gleichzeitig.
+  var SLOT_KEYS = ["realId", "copyFrom", "fakeId", "fakeName", "fakeUsername", "fakeDate", "look", "colors",
+    "banner", "connections", "badges", "extra", "hideReal", "copiedId", "wishId", "colorSource"];
+
+  function savedSlots() {
+    var list = parse(storage.accounts).list;
+    return Array.isArray(list) && list.length ? list : [{}];
+  }
+
+  function slotIndex(count) {
+    var at = parseInt(storage.slot, 10) || 0;
+    return at >= 0 && at < count ? at : 0;
+  }
+
+  /** Alle Accounts. Der gewaehlte ist storage selbst, damit Aenderungen sofort gelten. */
+  function slots() {
+    var list = savedSlots(), at = slotIndex(list.length);
+    return list.map(function (saved, index) {
+      return index === at ? storage : saved && typeof saved === "object" ? saved : {};
+    });
+  }
+
+  function snapshot(config) {
+    var copy = {};
+    SLOT_KEYS.forEach(function (key) { copy[key] = typeof config[key] === "string" ? config[key] : ""; });
+    return copy;
+  }
+
+  /** Speichert alle Accounts und holt den an Stelle index in den Speicher. */
+  function useSlots(list, index) {
+    index = Math.max(0, Math.min(index, list.length - 1));
+    SLOT_KEYS.forEach(function (key) { storage[key] = list[index][key]; });
+    storage.accounts = JSON.stringify({ list: list });
+    storage.slot = String(index);
+    refresh();
+  }
+
+  function selectSlot(index) {
+    useSlots(slots().map(snapshot), index);
+  }
+
+  function addSlot() {
+    var list = slots().map(snapshot);
+    list.push(snapshot({ fakeId: DEFAULT_ID, hideReal: "0" }));
+    useSlots(list, list.length - 1);
+  }
+
+  function removeSlot() {
+    var list = slots().map(snapshot);
+    if (list.length < 2) return;
+    var at = slotIndex(list.length);
+    list.splice(at, 1);
+    useSlots(list, at - 1);
   }
 
   // ---- Cosmetics -------------------------------------------------------
@@ -106,8 +182,9 @@
     try { return JSON.parse(json) || {}; } catch (e) { return {}; }
   }
 
-  function ownLook() {
-    return parse(storage.look);
+  /** Ohne Angabe: der gewaehlte Account. */
+  function ownLook(config) {
+    return parse((config || storage).look);
   }
 
   /** Laesst nur bekannte Formen zu, damit kaputte Daten Discord nicht stoeren. */
@@ -314,7 +391,7 @@
     if (!message || typeof message !== "object") return false;
     if (shiftsOthers()) return true;
     var author = (message.author && message.author.id) || message.authorId;
-    return !!ownId && author === ownId;
+    return !!(author && mine[author]);
   }
 
   function unshift(entry) {
@@ -391,13 +468,13 @@
     var message = null;
     try { message = metro.findByStoreName("MessageStore").getMessage(channelId, messageId); } catch (e) {}
     var author = message && ((message.author && message.author.id) || message.authorId);
-    return !!ownId && author === ownId;
+    return !!(author && mine[author]);
   }
 
   /** Um wie viel die Zeit zu dieser ID frueher sein soll, sonst 0. */
   function listShift(id) {
     var ms = parseShift(storage.shiftWeeks);
-    if (!ms || typeof id !== "string" || id === ownId) return 0;
+    if (!ms || typeof id !== "string" || mine[id]) return 0;
     var channel = lastMessages()[id];
     if (!channel || !(shiftsOthers() || writtenByMe(channel, id))) return 0;
     timeHits.Liste++;
@@ -606,11 +683,15 @@
   }
 
   /** Sicherheitsnetz: Tauscht Links erst beim Erzeugen der Ansicht. */
+  // Ob irgendein Account eigene Bilder oder Farben hat. jsx laeuft extrem oft,
+  // deshalb wird das nur bei jeder Aenderung einmal ausgerechnet.
+  var imageLooks = false, displayLooks = false;
+
   function swapImages(args) {
     var props = args[1];
-    var look = ownId && looks[ownId];
-    if (!props || typeof props !== "object" || !look || (!look.banner && !look.avatar)) return;
-    if (look.banner && props.displayProfile) patchDisplayProfile(props.displayProfile);
+    if (!props || typeof props !== "object" || !displayLooks) return;
+    if (props.displayProfile) patchDisplayProfile(props.displayProfile);
+    if (!imageLooks) return;
     var next = null;
     for (var key in props) {
       if (key === "children" || key === "style") continue;
@@ -653,6 +734,32 @@
         });
       } catch (e) {}
     });
+    try { patchThemeFlag(proto, "canEditThemes"); } catch (e) {}
+  }
+
+  /**
+   * Die Profilansicht zeichnet den Verlauf nur, wenn dieser Schalter an ist. Er haengt
+   * am Nitro des Kontos. Nur fuer die Anzeige eigener Accounts mit kopierten Farben.
+   */
+  function patchThemeFlag(proto, name) {
+    var holder = proto, old = null;
+    while (holder && holder !== Object.prototype && !(old = Object.getOwnPropertyDescriptor(holder, name))) {
+      holder = Object.getPrototypeOf(holder);
+    }
+    if (!old || typeof old.get !== "function") return;
+    var own = Object.getOwnPropertyDescriptor(proto, name);
+    Object.defineProperty(proto, name, {
+      configurable: true,
+      enumerable: old.enumerable,
+      get: function () {
+        var look = mine[this.userId] && looks[this.userId];
+        return look && look.colors ? true : old.get.call(this);
+      }
+    });
+    unpatches.push(function () {
+      if (own) Object.defineProperty(proto, name, own);
+      else delete proto[name];
+    });
   }
 
   // Zaehlt, wie oft Discord die Hintergrundfarben des eigenen Profils abfragt.
@@ -661,7 +768,7 @@
   /** Die fertigen Farben fuers eigene Profil, oder null, wenn nichts zu aendern ist. */
   function ownTheme(user, profile, pending, oldFirst, oldSecond) {
     var id = (user && user.id) || (profile && profile.userId);
-    if (!ownId || id !== ownId) return null;
+    if (!id || !mine[id]) return null;
     themeHits.Abfrage++;
     var colors = looks[id] && looks[id].colors;
     // Im Profil-Editor gelten die Farben, die dort gerade ausprobiert werden.
@@ -740,12 +847,15 @@
     looks = {};
     copies = new WeakMap();
     mergedLists = new WeakMap();
-    if (ownId) {
-      var own = cleanLook(ownLook());
-      if (Object.keys(own).length) looks[ownId] = own;
-      var mine = privateLook();
-      if (Object.keys(mine).length) looks[ownId] = Object.assign({}, looks[ownId], mine);
-    }
+    imageLooks = displayLooks = false;
+    Object.keys(mine).forEach(function (id) {
+      var config = mine[id].config;
+      var look = Object.assign(cleanLook(ownLook(config)), privateLook(config, id));
+      if (!Object.keys(look).length) return;
+      looks[id] = look;
+      if (look.banner || look.avatar) imageLooks = true;
+      if (look.banner || look.avatar || look.colors) displayLooks = true;
+    });
     try {
       var store = userStore();
       Object.keys(looks).forEach(function (id) { dressUser(store.getUser(id)); });
@@ -1137,15 +1247,45 @@
    * Profil genau nach: Alter Look weg, eigene echte Sachen ausgeblendet.
    * Liefert die Anzahl der Teile.
    */
+  /**
+   * Was Discord schon geladen hat, Luecken aus derselben Abfrage wie beim Oeffnen eines
+   * Profils. Nur die Abfrage sagt sicher, wer Nitro hat und welche Verbindung einen Haken.
+   */
+  function readProfile(id, quick) {
+    var loaded = null;
+    try { loaded = loadedProfile(id); } catch (e) {}
+    if (!loaded) return Promise.resolve().then(function () { return fetchProfile(id); });
+    if (quick) return Promise.resolve(loaded);
+    // Haengt die Abfrage, reicht nach 8 Sekunden, was schon geladen ist.
+    var late = new Promise(function (resolve) { setTimeout(function () { resolve(null); }, 8000); });
+    var asking = Promise.resolve().then(function () { return fetchProfile(id); }).catch(function () { return null; });
+    return Promise.race([asking, late]).then(function (asked) {
+      if (!asked) return loaded;
+      var source = Object.assign({}, loaded);
+      // Verlauf und Banner fehlen ohne Nitro absichtlich, die bleiben weg.
+      Object.keys(asked).forEach(function (key) {
+        if (source[key] == null && key !== "colors" && key !== "banner") source[key] = asked[key];
+      });
+      if (Array.isArray(asked.connections)) source.connections = asked.connections;
+      // Ohne Nitro-Angabe im Speicher entscheidet die Abfrage ueber Verlauf und Banner.
+      if (loaded.premium == null && asked.premium != null && !looks[id]) {
+        ["premium", "colors", "banner"].forEach(function (key) { source[key] = asked[key]; });
+      }
+      return source;
+    });
+  }
+
   function copyProfile(id, only) {
     if (!/^\d{17,20}$/.test(id)) return Promise.resolve(0);
-    var loadedAlready = loadedProfile(id);
+    // Wechselt man waehrenddessen den Account, landet nichts beim falschen.
+    var slot = storage.slot;
     return Promise.all([
-      Promise.resolve(loadedAlready || fetchProfile(id)).then(function (source) {
+      readProfile(id, !!only).then(function (source) {
         return only ? source : fillColors(source);
       }),
       !only || only === "activity" ? readHistory(id) : null
     ]).then(function (results) {
+      if (storage.slot !== slot) return 0;
       var source = results[0], history = results[1];
       var look = cleanLook(only ? { banner: only === "banner" ? source.anyBanner : null } : source);
       var badges = only && only !== "badges" ? [] : cleanBadges(source.badges);
@@ -1218,12 +1358,33 @@
       if (!ok || seen[key]) return false;
       return (seen[key] = true);
     }).map(function (entry) {
-      return { type: entry.type, name: entry.name, verified: entry.verified !== false };
+      var clean = { type: entry.type, name: entry.name, verified: hasCheck(entry) };
+      var info = cleanMetadata(entry.metadata);
+      if (info) clean.metadata = info;
+      return clean;
     });
   }
 
-  function ownConnections() {
-    return cleanConnections(parse(storage.connections).list);
+  /** Der Haken neben dem Namen. Fehlt die Angabe, gibt es keinen. */
+  function hasCheck(entry) {
+    var value = entry.verified !== undefined ? entry.verified : entry.isVerified;
+    return value === true || value === 1 || value === "1" || value === "true";
+  }
+
+  /** Zusatzangaben wie Follower oder "seit". Nur einfache Werte. */
+  function cleanMetadata(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    var clean = {}, count = 0;
+    Object.keys(raw).slice(0, 20).forEach(function (key) {
+      var value = raw[key];
+      var simple = typeof value === "string" ? value.length <= 200 : typeof value === "number" || typeof value === "boolean";
+      if (/^\w{1,40}$/.test(key) && simple) { clean[key] = value; count++; }
+    });
+    return count ? clean : null;
+  }
+
+  function ownConnections(config) {
+    return cleanConnections(parse((config || storage).connections).list);
   }
 
   function saveConnections(list) {
@@ -1276,8 +1437,8 @@
     });
   }
 
-  function ownBadges() {
-    return cleanBadges(parse(storage.badges).list);
+  function ownBadges(config) {
+    return cleanBadges(parse((config || storage).badges).list);
   }
 
   function saveBadges(list) {
@@ -1286,14 +1447,14 @@
   }
 
   /** Abzeichen, Verbindungen und der Schalter zum Ausblenden. */
-  function privateLook() {
-    var look = {}, badges = ownBadges(), connections = ownConnections();
-    var hide = storage.hideReal === "1";
-    var extra = ownExtra();
+  function privateLook(config, id) {
+    var look = {}, badges = ownBadges(config), connections = ownConnections(config);
+    var hide = config.hideReal === "1";
+    var extra = ownExtra(config);
     if (hide) look.hide = true;
     if (extra.widgets) look.widgets = decode(extra.widgets);
     if (extra.wishlist) look.wishlist = decode(extra.wishlist);
-    if (extra.history) look.history = swapText(decode(extra.history), ME, ownId);
+    if (extra.history) look.history = swapText(decode(extra.history), ME, id);
     if (hide || extra.activities) look.activities = decode(extra.activities || []);
     if (hide || badges.length) look.badges = badges;
     if (hide || connections.length) {
@@ -1397,8 +1558,8 @@
     return "Früher: " + (info.game_name || info.activity_name || media.title || info.media_title || "Aktivität");
   }
 
-  function ownExtra() {
-    var saved = parse(storage.extra), extra = {};
+  function ownExtra(config) {
+    var saved = parse((config || storage).extra), extra = {};
     if (Array.isArray(saved.widgets) && saved.widgets.length) extra.widgets = saved.widgets;
     if (saved.wishlist && Array.isArray(saved.wishlist.ids) && saved.wishlist.ids.length) extra.wishlist = saved.wishlist;
     if (Array.isArray(saved.activities)) {
@@ -1442,9 +1603,8 @@
     return extra;
   }
 
-  function mergeActivities(real) {
-    var look = looks[ownId];
-    var wantedList = look && look.activities;
+  function mergeActivities(look, real) {
+    var wantedList = look.activities;
     if (!wantedList) return real;
     if (look.hide || !Array.isArray(real) || !real.length) return wantedList;
     if (!mergedLists.has(real)) mergedLists.set(real, wantedList.concat(real));
@@ -1458,7 +1618,8 @@
     Object.keys(methods).forEach(function (method) {
       if (typeof store[method] !== "function") return;
       undo.push(patcher.after(method, store, function (args, result) {
-        return ownId && args[0] === ownId && looks[ownId] ? methods[method](looks[ownId], args, result) : result;
+        var look = mine[args[0]] && looks[args[0]];
+        return look ? methods[method](look, args, result) : result;
       }));
     });
     if (!undo.length) throw new Error(storeName);
@@ -1484,8 +1645,8 @@
     // schickt Discord die eigene Aktivitaet an andere.
     tryPatch("Aktivität", function () {
       return patchStore("PresenceStore", {
-        getActivities: function (look, args, real) { return mergeActivities(real); },
-        getUnfilteredActivities: function (look, args, real) { return mergeActivities(real); },
+        getActivities: function (look, args, real) { return mergeActivities(look, real); },
+        getUnfilteredActivities: function (look, args, real) { return mergeActivities(look, real); },
         getPrimaryActivity: function (look, args, real) {
           return look.activities ? look.activities[0] || null : real;
         },
@@ -1518,6 +1679,12 @@
     } catch (e) { return "Profil noch nicht geladen"; }
   }
 
+  /** Die gespeicherten Verlaufsfarben des gewaehlten Accounts. */
+  function savedColors(look) {
+    if (!look.colors) return "keine";
+    return look.colors.map(function (color) { return color == null ? "von Discord" : hex(color); }).join(" ");
+  }
+
   function tagInfo() {
     try { return (readTag(userStore().getUser(ownId)) || { tag: "keiner" }).tag; } catch (e) { return "unbekannt"; }
   }
@@ -1545,8 +1712,10 @@
   function patchAll() {
     tryPatch("ID kopieren", function () {
       return patcher.before("setString", metro.common.clipboard, function (args) {
-        // Nur exakt die eigene ID ersetzen, alles andere normal kopieren.
-        if (ownId && args[0] === ownId) args[0] = storage.fakeId || DEFAULT_ID;
+        // Nur exakt die eigenen IDs ersetzen, alles andere normal kopieren.
+        // Direkt aus den Einstellungen, die koennen sich ohne refresh aendern.
+        var wish = typeof args[0] === "string" && mine[args[0]];
+        if (wish) args[0] = wish.config.fakeId || DEFAULT_ID;
       });
     });
     tryPatch("Eigener Nutzer", function () {
@@ -1581,15 +1750,15 @@
     });
     tryPatch("Name auf Servern", function () {
       return patcher.after("getNick", metro.findByStoreName("GuildMemberStore"), function (args, nick) {
-        return ownId && args[1] === ownId && wanted.globalName ? wanted.globalName : nick;
+        var wish = mine[args[1]];
+        return wish && wish.globalName ? wish.globalName : nick;
       });
     });
     tryPatch("Name im Chat", function () {
       return patcher.after("generate", metro.findByName("RowManager").prototype, function (args, row) {
         var message = row && row.message;
-        if (message && ownId && message.authorId === ownId && wanted.globalName) {
-          message.username = wanted.globalName;
-        }
+        var wish = message && mine[message.authorId];
+        if (wish && wish.globalName) message.username = wish.globalName;
       });
     });
     tryPatch("Rahmen im Chat (Absender)", function () {
@@ -1629,7 +1798,8 @@
     tryPatch("Alte Aktivitäten", patchHistory);
     tryPatch("Join-Datum", function () {
       return patcher.after("extractTimestamp", metro.findByProps("extractTimestamp"), function (args, time) {
-        if (ownId && args[0] === ownId && wanted.time !== null) return wanted.time;
+        var wish = mine[args[0]];
+        if (wish && wish.time !== null) return wish.time;
         // Manche Ansichten lesen die Uhrzeit aus der Nachrichten-ID.
         if (shiftedId && args[0] === shiftedId) return time - shiftedBy;
         return time - listShift(args[0]);
@@ -1647,7 +1817,7 @@
     vendetta.storage.useProxy(storage);
     var h = React.createElement;
     var openState = React.useState(""), open = openState[0], setOpen = openState[1];
-    var personState = React.useState(""), person = personState[0], setPerson = personState[1];
+    var sureState = React.useState(false), sure = sureState[0], setSure = sureState[1];
     var noteState = React.useState(""), note = noteState[0], setNote = noteState[1];
     var catalogState = React.useState(null), catalog = catalogState[0], setCatalog = catalogState[1];
     var kindState = React.useState("deco"), kind = kindState[0], setKind = kindState[1];
@@ -1731,11 +1901,23 @@
     }
     function copy(only) {
       return function () {
+        var slot = storage.slot;
         setNote("Kopiere ...");
-        Promise.resolve().then(function () { return copyProfile(person.trim(), only); }).then(function (found) {
+        Promise.resolve().then(function () { return copyProfile(String(storage.copyFrom || "").trim(), only); }).then(function (found) {
+          if (storage.slot !== slot) return;
           setNote(found ? found + (found === 1 ? " Teil" : " Teile") + " kopiert. Was du nicht willst, tippst du unten an."
             : "Nichts gefunden. Stimmt die User-ID?");
-        }).catch(function () { setNote("Profil konnte nicht geladen werden. Öffne es zuerst in Discord."); });
+        }).catch(function () {
+          if (storage.slot === slot) setNote("Profil konnte nicht geladen werden. Öffne es zuerst in Discord.");
+        });
+      };
+    }
+    /** Beim Wechseln gehoeren Meldung und Rueckfrage zum alten Account. */
+    function switching(action) {
+      return function () {
+        setNote("");
+        setSure(false);
+        action();
       };
     }
 
@@ -1779,35 +1961,48 @@
       }));
     });
     connections.forEach(function (entry) {
-      chips.push(chip("c" + entry.type + entry.name, PLATFORMS[entry.type] + ": " + entry.name, null, function () {
+      var label = PLATFORMS[entry.type] + ": " + entry.name + (entry.verified ? " ✓" : "");
+      chips.push(chip("c" + entry.type + entry.name, label, null, function () {
         saveConnections(connections.filter(function (other) { return other !== entry; }));
       }));
     });
 
-    var idWrong = !/^\d{17,20}$/.test((storage.realId || "").trim());
+    var accounts = slots(), at = slotIndex(accounts.length), many = accounts.length > 1;
+    var myId = validId(storage.realId);
+    var idWrong = !myId;
+    // Die gleiche echte ID schon bei einem Account davor: Dort gilt sie.
+    var firstWithId = myId ? accounts.map(function (config) { return validId(config.realId); }).indexOf(myId) : at;
     var dateWrong = storage.fakeDate && parseDate(storage.fakeDate) === null;
     var missing = Object.keys(status).filter(function (key) { return !status[key]; });
 
     return h(
       RN.ScrollView,
       { contentContainerStyle: { padding: 12, paddingBottom: 60 }, keyboardShouldPersistTaps: "handled" },
-      idWrong ? card([
-        title("Zuerst: deine echte User-ID"),
-        setting("realId", "17 bis 20 Ziffern"),
-        text("Ohne sie ändert das Plugin nichts.", "#f23f43")
-      ]) : null,
-
       card([
-        title("Profil kopieren"),
-        text("Profil der Person öffnen, auch Board und Wunschliste kurz antippen. Dann User-ID kopieren und hier einfügen. Alles kopieren ersetzt deinen bisherigen Look und auch deine Wunsch-ID."),
-        field(person, "User-ID der Person", setPerson),
+        many ? row(accounts.map(function (config, index) {
+          var name = String(config.fakeName || "").trim();
+          return button("Account " + (index + 1) + (name ? ": " + name : ""), switching(function () { selectSlot(index); }), index === at);
+        })) : null,
+        title(many ? "Account " + (at + 1) : "Profil kopieren"),
+        text("User-ID zum Kopieren: Profil der Person öffnen, auch Board und Wunschliste kurz antippen. Dann ihre User-ID kopieren und hier einfügen."),
+        field(storage.copyFrom, "User-ID der Person", function (value) { storage.copyFrom = value; }),
+        text("Darunter deine echte User-ID. Dieser Account sieht dann so aus."),
+        setting("realId", "17 bis 20 Ziffern"),
+        idWrong ? text("Ohne deine echte User-ID ändert das Plugin nichts.", "#f23f43") : null,
+        firstWithId < at ? text("Diese ID hat schon Account " + (firstWithId + 1) + ". Dort gilt sie, hier nicht.", "#f23f43") : null,
         button("Alles kopieren", copy(), true, true),
         row([button("Nur Banner", copy("banner")), button("Nur Abzeichen", copy("badges")), button("Nur Aktivität", copy("activity"))]),
-        note ? text(note, "#ffffff") : null
+        note ? text(note, "#ffffff") : null,
+        text("Alles kopieren ersetzt den bisherigen Look dieses Accounts und auch seine Wunsch-ID."),
+        row([
+          button("+ Account hinzufügen", switching(addSlot)),
+          many && !sure ? button("Account entfernen", function () { setSure(true); }) : null,
+          many && sure ? button("Ja, Account " + (at + 1) + " entfernen", switching(removeSlot), true) : null
+        ])
       ]),
 
       card([
-        title("Mein Look"),
+        title(many ? "Look von Account " + (at + 1) : "Mein Look"),
         text(chips.length ? "Antippen zum Entfernen:" : "Noch leer. Kopiere oben ein Profil oder wähle unten etwas aus."),
         row(chips),
         button("Echtes ausblenden: " + (hide ? "AN" : "AUS"), function () {
@@ -1825,9 +2020,7 @@
           dateWrong ? text("Datum nicht erkannt. Beispiel: Nov 1, 2008", "#f23f43") : null,
           text("Pronomen (leer = nicht ändern)"), lookField("pronouns", "er/ihm"),
           text("Bio (leer = nicht ändern)"), lookField("bio", "Über mich"),
-          text("Wunsch-ID beim Kopieren"), setting("fakeId", DEFAULT_ID),
-          idWrong ? null : text("Deine echte User-ID"),
-          idWrong ? null : setting("realId", "17 bis 20 Ziffern")
+          text("Wunsch-ID beim Kopieren"), setting("fakeId", DEFAULT_ID)
         ];
       }),
 
@@ -1919,7 +2112,9 @@
         return [text(Object.keys(status).map(function (key) {
           return (status[key] ? "OK: " : "FEHLT: ") + key;
         }).join("\n") + (chatFields ? "\nChat-Felder: " + chatFields : "") +
-          "\nFarben: " + colorInfo() + (storage.colorSource ? "\nVerlauf der Person: " + storage.colorSource : "") + "\nProfil-Verlauf: " + hits(themeHits) + "\nNachrichten-Datum: " + hits(timeHits) + "\nServer-Tag: " + tagInfo() + "\nBanner: " + hits(bannerHits) + "\nProfilbild: " + hits(avatarHits) +
+          "\nAccounts: " + accounts.length + ", gewählt " + (at + 1) + ", aktiv " + Object.keys(mine).length +
+          "\nFarben: " + colorInfo() + (storage.colorSource ? "\nVerlauf der Person: " + storage.colorSource : "") +
+          "\nGespeicherter Verlauf: " + savedColors(look) + "\nProfil-Verlauf: " + hits(themeHits) + "\nNachrichten-Datum: " + hits(timeHits) + "\nServer-Tag: " + tagInfo() + "\nBanner: " + hits(bannerHits) + "\nProfilbild: " + hits(avatarHits) +
           "\nGewählt: " + (Object.keys(look).join(", ") || "nichts") + "\nVersion: " + VERSION)];
       })
     );
@@ -1928,7 +2123,7 @@
   return {
     onLoad: function () {
       if (typeof storage.fakeId !== "string") storage.fakeId = DEFAULT_ID;
-      ["realId", "fakeName", "fakeUsername", "fakeDate", "look", "colors", "banner", "connections", "badges", "extra", "hideReal", "copiedId", "wishId", "colorSource", "shiftWeeks", "shiftAll"].forEach(function (key) {
+      SLOT_KEYS.concat(["shiftWeeks", "shiftAll", "accounts", "slot"]).forEach(function (key) {
         if (typeof storage[key] !== "string") storage[key] = "";
       });
       // Frueher gab es den Schalter getrennt fuer Abzeichen und Verbindungen.
@@ -1943,6 +2138,7 @@
       unpatches = [];
       displayPatched = null;
       restore();
+      mine = Object.create(null);
       undress();
       looks = {};
       copies = new WeakMap();
