@@ -2,13 +2,36 @@
   // Der Loader fuehrt "return <diese Datei>" aus: Die Datei muss deshalb direkt
   // mit dem Ausdruck beginnen und darf nicht mit einem Semikolon enden.
   // Steht in der Diagnose, damit man sieht, ob ein Update angekommen ist.
-  var VERSION = "3.9";
+  var VERSION = "4.0";
   var DEFAULT_ID = "1234";
   var metro = vendetta.metro;
   var patcher = vendetta.patcher;
   var React = metro.common.React;
   var RN = metro.common.ReactNative;
-  var storage = vendetta.plugin.storage;
+  // Der echte Speicher des Plugins.
+  var root = vendetta.plugin.storage;
+  // Einstellungen, die jeder Account fuer sich hat.
+  var SLOT_KEYS = ["realId", "copyFrom", "fakeId", "fakeName", "fakeUsername", "fakeDate", "look", "colors",
+    "banner", "connections", "badges", "extra", "hideReal", "copiedId", "wishId", "colorSource"];
+
+  function slotKey(id, key) {
+    return id && id !== "0" && SLOT_KEYS.indexOf(key) >= 0 ? "s" + id + "." + key : key;
+  }
+
+  /**
+   * Sieht aus wie der Speicher, liest und schreibt die Account-Einstellungen aber im
+   * Bereich eines Accounts. Ohne id immer der gerade offene Tab.
+   */
+  function slotView(id) {
+    function name(key) { return slotKey(id || String(root.slot || "0"), key); }
+    return new Proxy({}, {
+      get: function (target, key) { return typeof key === "string" ? root[name(key)] : undefined; },
+      set: function (target, key, value) { root[name(key)] = value; return true; },
+      has: function (target, key) { return typeof key === "string" && name(key) in root; }
+    });
+  }
+
+  var storage = slotView();
 
   var unpatches = [];
   var status = {};
@@ -118,27 +141,64 @@
   }
 
   // ---- Mehrere Accounts ------------------------------------------------
-  // Jeder Account hat eigene Einstellungen. Der gewaehlte steht direkt im Speicher,
-  // alle zusammen in storage.accounts. Alle gelten gleichzeitig.
-  var SLOT_KEYS = ["realId", "copyFrom", "fakeId", "fakeName", "fakeUsername", "fakeDate", "look", "colors",
-    "banner", "connections", "badges", "extra", "hideReal", "copiedId", "wishId", "colorSource"];
+  // Jeder Account hat seinen eigenen Bereich im Speicher: Account mit Nummer 0 die
+  // alten Schluessel (realId, look ...), die anderen "s<Nummer>.realId" usw.
+  // Wechseln merkt sich nur die Nummer, es wird nichts umkopiert. Am Handy speichert
+  // jeder Schreibvorgang den ganzen Speicher, deshalb so wenige wie moeglich.
 
-  function savedSlots() {
-    var list = parse(storage.accounts).list;
-    return Array.isArray(list) && list.length ? list : [{}];
+  /** Nummern aller Accounts in Reihenfolge, z. B. ["0", "2"]. */
+  function slotIds() {
+    var ids = String(root.slotIds || "0").split(",").filter(function (id) { return /^\d+$/.test(id); });
+    return ids.length ? ids : ["0"];
   }
 
-  function slotIndex(count) {
-    var at = parseInt(storage.slot, 10) || 0;
-    return at >= 0 && at < count ? at : 0;
+  function slotIndex() {
+    var at = slotIds().indexOf(String(root.slot || "0"));
+    return at < 0 ? 0 : at;
   }
 
-  /** Alle Accounts. Der gewaehlte ist storage selbst, damit Aenderungen sofort gelten. */
+  function selectedSlot() {
+    return slotIds()[slotIndex()];
+  }
+
+  /** Alle Accounts als Ansicht auf ihren Bereich, in Reihenfolge. */
   function slots() {
-    var list = savedSlots(), at = slotIndex(list.length);
-    return list.map(function (saved, index) {
-      return index === at ? storage : saved && typeof saved === "object" ? saved : {};
+    return slotIds().map(function (id) { return slotView(id); });
+  }
+
+  function selectSlot(index) {
+    var id = slotIds()[index];
+    if (!id || id === selectedSlot()) return;
+    root.slot = id;
+    refresh();
+  }
+
+  function clearSlot(id) {
+    SLOT_KEYS.forEach(function (key) {
+      var name = slotKey(id, key);
+      if (root[name] === undefined || root[name] === "") return;
+      if (id === "0") root[name] = "";
+      else delete root[name];
     });
+  }
+
+  function addSlot() {
+    var ids = slotIds();
+    var id = String(Math.max.apply(null, ids.map(Number)) + 1);
+    clearSlot(id);
+    root.slotIds = ids.concat([id]).join(",");
+    root.slot = id;
+    refresh();
+  }
+
+  function removeSlot() {
+    var ids = slotIds();
+    if (ids.length < 2) return;
+    var at = slotIndex(), gone = ids.splice(at, 1)[0];
+    root.slotIds = ids.join(",");
+    root.slot = ids[Math.max(0, at - 1)];
+    clearSlot(gone);
+    refresh();
   }
 
   function snapshot(config) {
@@ -147,31 +207,29 @@
     return copy;
   }
 
-  /** Speichert alle Accounts und holt den an Stelle index in den Speicher. */
-  function useSlots(list, index) {
-    index = Math.max(0, Math.min(index, list.length - 1));
-    SLOT_KEYS.forEach(function (key) { storage[key] = list[index][key]; });
-    storage.accounts = JSON.stringify({ list: list });
-    storage.slot = String(index);
-    refresh();
-  }
-
-  function selectSlot(index) {
-    useSlots(slots().map(snapshot), index);
-  }
-
-  function addSlot() {
-    var list = slots().map(snapshot);
-    list.push(snapshot({ fakeId: DEFAULT_ID, hideReal: "0" }));
-    useSlots(list, list.length - 1);
-  }
-
-  function removeSlot() {
-    var list = slots().map(snapshot);
-    if (list.length < 2) return;
-    var at = slotIndex(list.length);
-    list.splice(at, 1);
-    useSlots(list, at - 1);
+  /** Version 3.7 bis 3.9 hat alle Accounts in storage.accounts umkopiert. Einmal umbauen. */
+  function migrateSlots() {
+    if (root.slotIds) return;
+    var list = parse(root.accounts).list;
+    if (Array.isArray(list) && list.length > 1) {
+      var at = parseInt(root.slot, 10) || 0;
+      if (at < 0 || at >= list.length) at = 0;
+      // Der damals gewaehlte Account stand direkt im Speicher, seine Kopie in der Liste war alt.
+      var data = list.map(function (saved, index) {
+        return snapshot(index === at ? root : saved && typeof saved === "object" ? saved : {});
+      });
+      data.forEach(function (config, index) {
+        if (!index) return;
+        SLOT_KEYS.forEach(function (key) { if (config[key]) root[slotKey(String(index), key)] = config[key]; });
+      });
+      if (at) SLOT_KEYS.forEach(function (key) { root[key] = data[0][key]; });
+      root.slotIds = data.map(function (config, index) { return index; }).join(",");
+      root.slot = String(at);
+    } else {
+      root.slotIds = "0";
+      root.slot = "0";
+    }
+    if (root.accounts) root.accounts = "";
   }
 
   // ---- Cosmetics -------------------------------------------------------
@@ -1816,7 +1874,7 @@
   };
 
   function Settings() {
-    vendetta.storage.useProxy(storage);
+    vendetta.storage.useProxy(root);
     var h = React.createElement;
     var openState = React.useState(""), open = openState[0], setOpen = openState[1];
     var sureState = React.useState(false), sure = sureState[0], setSure = sureState[1];
@@ -1840,7 +1898,7 @@
     }
     function field(value, placeholder, change) {
       return h(RN.TextInput, {
-        value: value, placeholder: placeholder, placeholderTextColor: "#80848e",
+        value: value == null ? "" : String(value), placeholder: placeholder, placeholderTextColor: "#80848e",
         autoCorrect: false, autoCapitalize: "none", onChangeText: change, style: INPUT
       });
     }
@@ -2131,14 +2189,17 @@
 
   return {
     onLoad: function () {
-      if (typeof storage.fakeId !== "string") storage.fakeId = DEFAULT_ID;
-      SLOT_KEYS.concat(["shiftWeeks", "shiftAll", "accounts", "slot"]).forEach(function (key) {
-        if (typeof storage[key] !== "string") storage[key] = "";
+      // Nur fuer Account 0 und die gemeinsamen Schluessel. Andere Accounts kommen mit leeren
+      // Feldern aus, das spart Schreibvorgaenge.
+      if (typeof root.fakeId !== "string") root.fakeId = DEFAULT_ID;
+      SLOT_KEYS.concat(["shiftWeeks", "shiftAll"]).forEach(function (key) {
+        if (typeof root[key] !== "string") root[key] = "";
       });
       // Frueher gab es den Schalter getrennt fuer Abzeichen und Verbindungen.
-      if (!storage.hideReal) {
-        storage.hideReal = parse(storage.badges).hide || parse(storage.connections).hide ? "1" : "0";
+      if (!root.hideReal) {
+        root.hideReal = parse(root.badges).hide || parse(root.connections).hide ? "1" : "0";
       }
+      migrateSlots();
       patchAll();
       refresh();
     },
