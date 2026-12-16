@@ -2,7 +2,7 @@
   // Der Loader fuehrt "return <diese Datei>" aus: Die Datei muss deshalb direkt
   // mit dem Ausdruck beginnen und darf nicht mit einem Semikolon enden.
   // Steht in der Diagnose, damit man sieht, ob ein Update angekommen ist.
-  var VERSION = "3.7";
+  var VERSION = "3.8";
   var DEFAULT_ID = "1234";
   var metro = vendetta.metro;
   var patcher = vendetta.patcher;
@@ -1915,6 +1915,7 @@
     /** Beim Wechseln gehoeren Meldung und Rueckfrage zum alten Account. */
     function switching(action) {
       return function () {
+        try { RN.Keyboard.dismiss(); } catch (e) {}
         setNote("");
         setSure(false);
         action();
@@ -1977,28 +1978,32 @@
 
     return h(
       RN.ScrollView,
-      { contentContainerStyle: { padding: 12, paddingBottom: 60 }, keyboardShouldPersistTaps: "handled" },
+      // "always": Ein Tipp wechselt sofort, auch wenn gerade die Tastatur offen ist.
+      { contentContainerStyle: { padding: 12, paddingBottom: 60 }, keyboardShouldPersistTaps: "always" },
+      // Ganz oben und immer drueckbar, egal was in den Feldern steht.
       card([
-        many ? row(accounts.map(function (config, index) {
+        row(accounts.map(function (config, index) {
           var name = String(config.fakeName || "").trim();
-          return button("Account " + (index + 1) + (name ? ": " + name : ""), switching(function () { selectSlot(index); }), index === at);
-        })) : null,
+          var label = "Account " + (index + 1) + (name ? ": " + name : validId(config.realId) ? "" : " (leer)");
+          return button(label, switching(function () { if (index !== at) selectSlot(index); }), index === at);
+        }).concat([button("+ Account hinzufügen", switching(addSlot))]))
+      ]),
+      card([
         title(many ? "Account " + (at + 1) : "Profil kopieren"),
         text("User-ID zum Kopieren: Profil der Person öffnen, auch Board und Wunschliste kurz antippen. Dann ihre User-ID kopieren und hier einfügen."),
         field(storage.copyFrom, "User-ID der Person", function (value) { storage.copyFrom = value; }),
         text("Darunter deine echte User-ID. Dieser Account sieht dann so aus."),
         setting("realId", "17 bis 20 Ziffern"),
-        idWrong ? text("Ohne deine echte User-ID ändert das Plugin nichts.", "#f23f43") : null,
+        idWrong ? text("Noch keine echte User-ID: Dieser Account ändert noch nichts. Wechseln geht trotzdem jederzeit oben.") : null,
         firstWithId < at ? text("Diese ID hat schon Account " + (firstWithId + 1) + ". Dort gilt sie, hier nicht.", "#f23f43") : null,
         button("Alles kopieren", copy(), true, true),
         row([button("Nur Banner", copy("banner")), button("Nur Abzeichen", copy("badges")), button("Nur Aktivität", copy("activity"))]),
         note ? text(note, "#ffffff") : null,
         text("Alles kopieren ersetzt den bisherigen Look dieses Accounts und auch seine Wunsch-ID."),
-        row([
-          button("+ Account hinzufügen", switching(addSlot)),
-          many && !sure ? button("Account entfernen", function () { setSure(true); }) : null,
-          many && sure ? button("Ja, Account " + (at + 1) + " entfernen", switching(removeSlot), true) : null
-        ])
+        many ? row([
+          !sure ? button("Account entfernen", function () { setSure(true); }) : null,
+          sure ? button("Ja, Account " + (at + 1) + " entfernen", switching(removeSlot), true) : null
+        ]) : null
       ]),
 
       card([
